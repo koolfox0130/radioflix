@@ -41,7 +41,7 @@ Netflix for Radio.
 - 予約データは既存の19項目形式で、名前に `_radioflix_<ID>` を付けます。`rsv/.radioflix/` に所有情報・登録／開始／終了／解除の記録を保存します。予約データには番組表の地域IDも含めます。
 - 所有情報と内容が一致する予約だけを操作します。同じ放送局の既存予約と時間が重なる場合は登録を拒否します。別の操作画面との同時登録を完全に排他する仕組みはないため、試験中は同じ番組をrfriends3側で操作しないでください。
 - 一覧とバッジは **RadioFlixから登録した予約** が対象です。rfriends3で直接作成した予約の取り込み・解除は対象外です。既存予約は上書き・削除しません。
-- 毎週予約は **同じ放送局・曜日・開始／終了時刻の固定枠** です。RadioFlixのDBにルールを保存し、60秒ごとの確認で前回の処理終了を確認してから次週分を作ります。番組移動や特番には追従しません。次週以降を登録するにはRadioFlixの稼働が必要です。すでに登録した単発ジョブはRadioFlix停止中もrfriends3が実行します。
+- 毎週予約はRadioFlixのDBに購読ルールを保存します。定期処理で前回の終了を確認し、予定時刻の前後2時間にある同じ放送局・正規化番組名の候補が一意の場合に次回分を登録します。確定済みの放送枠が変わった場合は、旧ジョブの解除を確認してから差し替えます。候補が見つからない場合や複数ある場合は確認を待ちます。次回分の登録にはRadioFlixの稼働が必要です。登録済みのジョブはRadioFlix停止中もrfriends3が実行します。
 - 録音ジョブは開始約2分前（分単位に切り下げ）に起動します。新規登録は開始3分前まで、解除はジョブ起動前までです。録音中の強制停止は行いません。大きな録音前マージン等を設定している環境は別途互換性確認が必要です。
 
 ### 設定と確認済み範囲
@@ -130,13 +130,17 @@ docker compose -f docker-compose.yml -f docker-compose.rfriends.yml build
 | `GET /api/programs/{id}/broadcasts` | 予約可能な放送回を取得 |
 | `GET /api/reservations` | 対応情報・状態・処理履歴を一覧取得 |
 | `POST /api/reservations` | `program_id`, `broadcast_id`, `mode: once/weekly` で登録 |
-| `DELETE /api/reservations/{id}` | 解除（再実行可能） |
+| `DELETE /api/reservations/{id}` | 単発予約の解除（再実行可能） |
+| `GET /api/subscriptions` | 毎週録音ルールの確認 |
+| `DELETE /api/subscriptions/{id}` | 毎週録音ルールの解除と現在回の解除確認（再実行可能） |
 | `POST /api/reservations/{id}/refresh` | 録音側の状態再確認と中断処理の復旧 |
 | `POST /api/reservations/{id}/retry` | 未登録を確認したジョブを同じIDで再登録 |
 
 操作結果は返却JSONの `state` と `message` で判定します。操作記録が保存できた場合、録音側で失敗してもHTTP 200と失敗状態を返します。HTTP 200だけを予約成功として扱わないでください。
 
 ### バックアップと復旧
+
+本番での確認順序と公開経路の検証は [rfriends3 録音予約の本番確認手順](docs/rfriends-reservations-production.md) を参照してください。
 
 - SQLiteを削除して再登録しないでください。DBには予約ID・毎週ルール・解除意図・録音側の対応情報が入っています。SQLiteのbackup APIまたはRadioFlix停止中のファイルコピーで保全します。`docker compose down -v` は予約DBを削除するため使用しないでください。
 - rfriends3側は、RadioFlixが作った `rsv/*_radioflix_*` と `rsv/.radioflix/` の所有情報も保全します。認証情報を含み得るatジョブ全文や環境変数をログ・Gitへ保存しないでください。バックアップ先はリポジトリの外に置きます。
