@@ -183,6 +183,8 @@ RADIOFLIX_TEST_PHP_COMMAND='["docker","run","--rm","--network=none","--read-only
 - **フロントエンド**　Node.js 24と `npm ci` で依存関係を揃え、TypeScript型チェック、ESLint、本番ビルドを実行します。
 - **ブラウザー**　PlaywrightとChromiumで予約、番組表、再生・画面遷移の既存テストを順次実行します。失敗の詳細は該当ステップのログを確認してください。
 
+NASの手動読み取り監査は別の[隔離SSHサービス手順](docs/radioflix-nas-readonly-audit.md)に従います。UGREEN標準SSH（TCP/22）は管理者用として残し、監査専用鍵はTailscale内TCP/2222の独立したSSHデーモンでのみ受け付けます。NAS導入・Tailscale許可変更・実予約操作はPR CIに含めません。
+
 ### ローカルでの再現（Linux）
 
 Python 3.14、PHP CLI、`ffmpeg` と `ffprobe`、Node.js 24を用意し、リポジトリのルートで実行します。
