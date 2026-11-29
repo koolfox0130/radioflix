@@ -1,0 +1,76 @@
+name: NAS connectivity preflight (read-only)
+
+# Manual, trusted-main-only connectivity check. Never run with PR credentials.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radioflix-nas-connectivity
+  cancel-in-progress: false
+
+jobs:
+  connectivity:
+    if: github.repository == 'koolfox0130/radioflix' && github.ref == 'refs/heads/main' && github.actor == 'koolfox0130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: radioflix-nas-readonly
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require explicitly armed, restricted environment
+        env:
+          ARMED: ${{ vars.RADIOFLIX_NAS_READONLY_ARMED }}
+          CLIENT_ID: ${{ vars.RADIOFLIX_TS_OIDC_CLIENT_ID }}
+          AUDIENCE: ${{ vars.RADIOFLIX_TS_OIDC_AUDIENCE }}
+          NAS_IP: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
+        run: |
+          python3 - <<'PY'
+          import ipaddress
+          import os
+
+          if os.environ.get("ARMED") != "reviewed":
+              raise SystemExit("NAS read-only environment is not armed")
+          if not os.environ.get("CLIENT_ID", "").strip():
+              raise SystemExit("Tailscale OIDC client ID is not configured")
+          if not os.environ.get("AUDIENCE", "").strip():
+              raise SystemExit("Tailscale OIDC audience is not configured")
+          try:
+              address = ipaddress.IPv4Address(os.environ.get("NAS_IP", ""))
+          except ipaddress.AddressValueError as exc:
+              raise SystemExit("NAS Tailscale IPv4 address is invalid") from exc
+          if address not in ipaddress.IPv4Network("100.64.0.0/10"):
+              raise SystemExit("NAS address must be a Tailscale IPv4 address")
+          print("Read-only connection prerequisites: OK")
+          PY
+
+      - name: Join restricted Tailscale tailnet as an ephemeral runner
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
+        with:
+          oauth-client-id: ${{ vars.RADIOFLIX_TS_OIDC_CLIENT_ID }}
+          audience: ${{ vars.RADIOFLIX_TS_OIDC_AUDIENCE }}
+          tags: tag:radioflix-ci
+          ping: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
+
+      - name: Probe NAS SSH TCP port without logging in
+        env:
+          NAS_IP: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import socket
+
+          with socket.create_connection((os.environ["NAS_IP"], 22), timeout=5):
+              print("NAS TCP/22 is reachable via Tailscale")
+          PY
+
+      - name: Report preflight boundary
+        run: |
+          {
+            echo '### NAS connectivity preflight'
+            echo 'Tailscale peer and SSH TCP port: reachable.'
+            echo 'No SSH login, Docker operation, reservation change, or deployment occurred.'
+          } >> "$GITHUB_STEP_SUMMARY"
