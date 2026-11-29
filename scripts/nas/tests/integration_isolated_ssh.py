@@ -51,10 +51,11 @@ class RealSshBoundaryTest(unittest.TestCase):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-            config = setup.render_config("100.84.131.23")
+            # Exercise the exact listen address selected for Docker userspace
+            # networking, not a kernel-mode config rewritten for the fixture.
+            config = setup.render_config(setup.LOOPBACK)
             for before, after in (
                 ("Port 2222", f"Port {port}"),
-                ("ListenAddress 100.84.131.23", "ListenAddress 127.0.0.1"),
                 (f"HostKey {setup.HOST_KEY}", f"HostKey {host_key}"),
                 ("AllowUsers kool-fox", "AllowUsers runner"),
                 (f"AuthorizedKeysFile {setup.AUTHORIZED_KEYS}", f"AuthorizedKeysFile {authorized}"),

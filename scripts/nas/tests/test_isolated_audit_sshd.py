@@ -34,23 +34,30 @@ class IsolatedSshdTests(unittest.TestCase):
         for unsafe in ("0.0.0.0", "192.168.0.7", "Subsystem sftp"):
             self.assertNotIn(unsafe, config)
 
+    def test_userspace_mode_listens_only_on_loopback(self):
+        config = setup.render_config("127.0.0.1")
+        self.assertIn("ListenAddress 127.0.0.1", config)
+        self.assertIn("Port 2222", config)
+        self.assertNotIn("ListenAddress 0.0.0.0", config)
+        self.assertNotIn("ListenAddress 192.168.0.7", config)
+        self.assertIn("ForceCommand /usr/bin/python3 -I", config)
+
     def test_public_internet_address_is_rejected(self):
-        for address in ("0.0.0.0", "192.168.0.7", "127.0.0.1", "2001:db8::1"):
+        for address in ("0.0.0.0", "192.168.0.7", "127.0.0.2", "2001:db8::1"):
             with self.subTest(address=address), self.assertRaises((setup.SetupError, ipaddress.AddressValueError)):
                 setup.render_config(address)
 
-    def test_tailnet_ip_fails_closed_on_wrong_network_mode_or_assignment(self):
+    def test_tailnet_ip_fails_closed_on_wrong_network_mode_or_address(self):
         with mock.patch.object(setup, "run", side_effect=["bridge"]):
             with self.assertRaises(setup.SetupError):
-                setup.tailnet_address()
+                setup.ssh_listen_address()
         with mock.patch.object(setup, "run", side_effect=["host", "192.168.0.7"]):
             with self.assertRaises(setup.SetupError):
-                setup.tailnet_address()
+                setup.ssh_listen_address()
         with mock.patch.object(setup, "run", side_effect=["host", "100.84.131.23", "inet 100.84.131.23/32 scope global tailscale0"]):
-            self.assertEqual(setup.tailnet_address(), "100.84.131.23")
+            self.assertEqual(setup.ssh_listen_address(), "100.84.131.23")
         with mock.patch.object(setup, "run", side_effect=["host", "100.84.131.23", "inet 192.168.0.7/24 scope global eth0"]):
-            with self.assertRaises(setup.SetupError):
-                setup.tailnet_address()
+            self.assertEqual(setup.ssh_listen_address(), "127.0.0.1")
 
     def test_dedicated_key_rejects_duplicates_in_vendor_authorized_keys(self):
         with tempfile.TemporaryDirectory() as name:
@@ -129,23 +136,25 @@ class IsolatedSshdTests(unittest.TestCase):
                 ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(host_key)],
                 check=True, capture_output=True, timeout=10,
             )
-            config = setup.render_config("100.84.131.23").replace(
-                f"HostKey {setup.HOST_KEY}", f"HostKey {host_key}"
-            )
-            path = root / "config"
-            path.write_text(config)
-            result = subprocess.run(
-                ["/usr/sbin/sshd", "-T", "-f", str(path), "-C", "user=kool-fox,host=localhost,addr=127.0.0.1"],
-                text=True, capture_output=True, timeout=10,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            settings = dict(line.split(" ", 1) for line in result.stdout.splitlines() if " " in line)
-            self.assertEqual(settings["port"], "2222")
-            self.assertEqual(settings["listenaddress"], "100.84.131.23:2222")
-            self.assertEqual(settings["forcecommand"], f"/usr/bin/python3 -I {setup.AUDIT_SCRIPT}")
-            self.assertEqual(settings["authorizedkeysfile"], str(setup.AUTHORIZED_KEYS))
-            for key in ("passwordauthentication", "kbdinteractiveauthentication", "disableforwarding", "permittty"):
-                self.assertEqual(settings[key], "yes" if key == "disableforwarding" else "no")
+            for address in ("100.84.131.23", "127.0.0.1"):
+                with self.subTest(address=address):
+                    config = setup.render_config(address).replace(
+                        f"HostKey {setup.HOST_KEY}", f"HostKey {host_key}"
+                    )
+                    path = root / "config"
+                    path.write_text(config)
+                    result = subprocess.run(
+                        ["/usr/sbin/sshd", "-T", "-f", str(path), "-C", "user=kool-fox,host=localhost,addr=127.0.0.1"],
+                        text=True, capture_output=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    settings = dict(line.split(" ", 1) for line in result.stdout.splitlines() if " " in line)
+                    self.assertEqual(settings["port"], "2222")
+                    self.assertEqual(settings["listenaddress"], f"{address}:2222")
+                    self.assertEqual(settings["forcecommand"], f"/usr/bin/python3 -I {setup.AUDIT_SCRIPT}")
+                    self.assertEqual(settings["authorizedkeysfile"], str(setup.AUTHORIZED_KEYS))
+                    for key in ("passwordauthentication", "kbdinteractiveauthentication", "disableforwarding", "permittty"):
+                        self.assertEqual(settings[key], "yes" if key == "disableforwarding" else "no")
 
 
 if __name__ == "__main__":
