@@ -1,0 +1,28 @@
+name: NAS audit unit tests (no NAS access)
+
+# Untrusted PR code must not receive Tailscale, SSH, or deployment credentials.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/nas-connectivity.yml
+      - .github/workflows/nas-audit-tests.yml
+      - scripts/nas/**
+      - docs/radioflix-nas-readonly-audit.md
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Exercise restricted audit and fail-closed guards
+        run: python -m unittest discover -s scripts/nas/tests -v

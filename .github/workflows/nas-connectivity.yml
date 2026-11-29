@@ -1,8 +1,17 @@
 name: NAS connectivity preflight (read-only)
 
-# Manual, trusted-main-only connectivity check. Never run with PR credentials.
+# Preserve the existing workflow identity for the narrowly scoped Tailscale OIDC trust.
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: "TCP-only or restricted read-only NAS audit"
+        required: true
+        default: tcp-only
+        options:
+          - tcp-only
+          - restricted-audit
 
 permissions:
   contents: read
@@ -21,33 +30,43 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Require explicitly armed, restricted environment
+      - name: Verify manual safety gate
         env:
           ARMED: ${{ vars.RADIOFLIX_NAS_READONLY_ARMED }}
           CLIENT_ID: ${{ vars.RADIOFLIX_TS_OIDC_CLIENT_ID }}
           AUDIENCE: ${{ vars.RADIOFLIX_TS_OIDC_AUDIENCE }}
           NAS_IP: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
+          MODE: ${{ inputs.mode }}
         run: |
           python3 - <<'PY'
           import ipaddress
           import os
-
           if os.environ.get("ARMED") != "reviewed":
-              raise SystemExit("NAS read-only environment is not armed")
-          if not os.environ.get("CLIENT_ID", "").strip():
-              raise SystemExit("Tailscale OIDC client ID is not configured")
-          if not os.environ.get("AUDIENCE", "").strip():
-              raise SystemExit("Tailscale OIDC audience is not configured")
+              raise SystemExit("Read-only environment not armed")
+          if not os.environ.get("CLIENT_ID") or not os.environ.get("AUDIENCE"):
+              raise SystemExit("Tailscale OIDC configuration missing")
           try:
               address = ipaddress.IPv4Address(os.environ.get("NAS_IP", ""))
-          except ipaddress.AddressValueError as exc:
-              raise SystemExit("NAS Tailscale IPv4 address is invalid") from exc
+          except ipaddress.AddressValueError:
+              raise SystemExit("NAS Tailscale address invalid") from None
           if address not in ipaddress.IPv4Network("100.64.0.0/10"):
-              raise SystemExit("NAS address must be a Tailscale IPv4 address")
-          print("Read-only connection prerequisites: OK")
+              raise SystemExit("NAS IP must be in Tailscale range")
+          if os.environ.get('MODE') not in ('tcp-only', 'restricted-audit'):
+              raise SystemExit('Unsupported NAS check mode')
+          print("Read-only approval and OIDC prerequisites: OK")
           PY
 
-      - name: Join restricted Tailscale tailnet as an ephemeral runner
+      - name: Require dedicated audit credential before Tailscale join
+        if: inputs.mode == 'restricted-audit'
+        env:
+          AUDIT_PRIVATE_KEY: ${{ secrets.RADIOFLIX_NAS_AUDIT_SSH_KEY }}
+        run: |
+          if [[ -z "$AUDIT_PRIVATE_KEY" ]]; then
+            echo 'Missing dedicated NAS audit SSH key in protected Environment'
+            exit 1
+          fi
+
+      - name: Join Tailscale with narrowly scoped ephemeral identity
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
           oauth-client-id: ${{ vars.RADIOFLIX_TS_OIDC_CLIENT_ID }}
@@ -55,19 +74,99 @@ jobs:
           tags: tag:radioflix-ci
           ping: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
 
-      - name: Probe NAS SSH TCP port without logging in
+      - name: Probe NAS TCP/22 without logging in
+        if: inputs.mode == 'tcp-only'
         env:
           NAS_IP: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
         run: |
           python3 - <<'PY'
           import os
           import socket
-
-          with socket.create_connection((os.environ["NAS_IP"], 22), timeout=5):
-              print("NAS TCP/22 is reachable via Tailscale")
+          with socket.create_connection((os.environ['NAS_IP'], 22), timeout=5):
+              print('NAS TCP/22 is reachable via Tailscale')
           PY
 
-      - name: Report preflight boundary
+      - name: Run exact forced command and report sanitized checks
+        if: inputs.mode == 'restricted-audit'
+        env:
+          NAS_IP: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
+          AUDIT_PRIVATE_KEY: ${{ secrets.RADIOFLIX_NAS_AUDIT_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$AUDIT_PRIVATE_KEY" ]]; then
+            echo 'Missing dedicated NAS audit SSH key in protected Environment'
+            exit 1
+          fi
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/audit-key.XXXXXX")
+          known_hosts=$(mktemp "$RUNNER_TEMP/audit-host.XXXXXX")
+          report=$(mktemp "$RUNNER_TEMP/audit-report.XXXXXX")
+          trap 'rm -f "$key" "$known_hosts" "$report"' EXIT
+          printf '%s\n' "$AUDIT_PRIVATE_KEY" > "$key"
+          ssh-keygen -y -f "$key" > /dev/null
+
+          # ssh-keyscan alone is not trustworthy: compare to the independently
+          # observed NAS host ED25519 fingerprint before accepting the key.
+          ssh-keyscan -4 -T 5 -t ed25519 "$NAS_IP" > "$known_hosts" 2> /dev/null
+          lines=$(wc -l < "$known_hosts")
+          [[ "$lines" -eq 1 ]] || { echo 'NAS host key response missing or ambiguous'; exit 1; }
+          fingerprint=$(ssh-keygen -lf "$known_hosts" -E sha256 | awk '{print $2}')
+          [[ "$fingerprint" == 'SHA256:X4C7SuLzoMNbUFAOnQRruX+bYYcmHWoMEPM40Uf67eU' ]] || {
+            echo 'NAS host fingerprint mismatch: refusing SSH'
+            exit 1
+          }
+
+          timeout 25s ssh -T \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$known_hosts" \
+            -o PasswordAuthentication=no \
+            -o KbdInteractiveAuthentication=no \
+            -o ForwardAgent=no \
+            -o PermitLocalCommand=no \
+            -o ConnectTimeout=5 \
+            -i "$key" "kool-fox@$NAS_IP" radioflix-audit-v1 > "$report"
+
+          # Never echo the remote JSON, Docker env, image details or host paths
+          # into a public repository's workflow logs or artifacts.
+          python3 - "$report" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          expected = {
+              'all_containers_running', 'tunnel_is_internal_bridge',
+              'tunnel_has_only_expected_members', 'frontend_host_ports_closed',
+              'backend_host_ports_closed', 'backend_rfriends_writes_disabled',
+              'gateway_rfriends_writes_disabled', 'backend_timefree_writes_disabled',
+              'worker_timefree_writes_disabled', 'worker_boot_disabled',
+              'gateway_rootfs_readonly', 'worker_rootfs_readonly',
+              'backend_compose_files_present', 'worker_compose_files_present',
+          }
+          try:
+              payload = json.loads(Path(sys.argv[1]).read_text())
+              checks = payload['checks']
+              assert payload['schema'] == 'radioflix-nas-readonly-v1'
+              assert isinstance(checks, dict) and set(checks) == expected
+              assert all(type(value) is bool for value in checks.values())
+          except (OSError, ValueError, KeyError, TypeError, AssertionError):
+              raise SystemExit('NAS audit protocol invalid') from None
+
+          with open('/dev/stdout', 'w') as output:
+              for name in sorted(checks):
+                  output.write(f'{name}: {"PASS" if checks[name] else "NEEDS ACTION"}\n')
+          with open(__import__('os').environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write('### Restricted NAS safety audit\n')
+              summary.write('SSH forced-command probe only; no deployment or writes.\n\n')
+              for name in sorted(checks):
+                  summary.write(f'- {name}: {"PASS" if checks[name] else "NEEDS ACTION"}\n')
+          if not all(checks.values()):
+              raise SystemExit('Pre-deployment guardrails not met; no changes performed')
+          PY
+
+      - name: Report TCP-only boundary
+        if: inputs.mode == 'tcp-only'
         run: |
           {
             echo '### NAS connectivity preflight'
