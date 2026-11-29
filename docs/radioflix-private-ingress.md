@@ -1,0 +1,38 @@
+# RadioFlix NAS: ホスト公開ポートの閉鎖候補（未適用）
+
+## 確認済みの現状（2026-11-29）
+
+- Cloudflare Access は `https://radioflix.kool-fox.com` を保護している。
+- Cloudflare Tunnel の公開アプリケーション宛先は `http://radioflix-frontend:3000` に設定済み。`radioflix-tunnel` は内部bridgeで、参加コンテナは `cloudflared` と `radioflix-frontend` のみ。
+- フロントエンドの3001番とバックエンドの8001番が、いずれもホスト側へ公開されたまま。WindowsからNASのLANアドレスで `/api/reservations` に直接HTTP 200で到達した記録がある。Cloudflare Accessを通らない経路のため、先にこの公開を閉じる。
+- NASのバックエンドが参照する `/tmp/radioflix-prod-dryrun.CmQ9MGsI/backend-only-override.json` と、Timefree workerが参照する `/tmp/radioflix-image-pin.yml` は既に消えている。NASチェックアウトには未保存の変更が多数あるため、無条件の更新・上書き・`docker compose up` は禁止。
+- GitHub Actions の `restricted-audit` [run #3／attempt 2](https://github.com/koolfox0130/radioflix/actions/runs/46265564170) はTailscaleからの監査に成功し、14項目中10項目PASS／4項目NEEDS ACTIONで意図どおり停止した。Dockerの更新は発生していない。
+- `RFRIENDS_ENABLE_WRITES=0`、`RADIOFLIX_TIMEFREE_ENABLE_WRITES=0`、Timefree workerの`RADIOFLIX_TIMEFREE_BOOT_MODE=disabled`は監査でPASS。
+
+## 永続化する候補
+
+`docker-compose.private-ingress.yml` を、ベース・rfriends・Timefree-disabled・検証済みイメージ固定の最後に適用する。`!reset []` によりfrontend/backendのホスト公開ポートを空にし、frontendの既存default networkを維持したまま、外部`radioflix-tunnel`へ接続する。Backendの既存ネットワーク、Gateway、worker、書き込みゲートには触らない。
+
+`cloudflared` は別のComposeプロジェクト。NAS側に既に作成された `/home/kool-fox/Docker/cloudflared/docker-compose.radioflix-tunnel.yml` が永続ファイルとして存在し、元Composeと合わせたconfigのネットワーク定義が検証済みという報告がある。ただし稼働中コンテナのComposeラベルはこの追加ファイルをまだ指していない。Cloudflare Tunnelは他サービスにも使われるため、今回の目的で再作成しない。
+
+## 本番適用の停止条件
+
+以下のいずれかが未確認なら、**NASのコンテナ再作成はしない**。
+
+1. 消失した一時Composeを実コンテナの設定と突き合わせ、backend/workerが参照する**すべての**Composeファイルを永続パスで再構成できている。
+2. frontend/backend/worker/gatewayの稼働イメージIDと完全な設定（mountの読み書き、user、group、権限、安全フラグ、network、環境キー）を候補と比較し、意図しない差分がない。
+3. frontendとbackendそれぞれの単独再作成に対して、ロールバックできるイメージとCompose構成が確保されている。既存SQLite・rfriends3所有記録・現在の`at`キューの保全計画がある。
+4. `docker compose config --format json`で、最終の両サービスの`ports=[]`、frontendの`radioflix-tunnel`接続、書き込みゲート0、worker disabledを検証した。**configの全文は環境や秘密情報を含み得るため外部に貼り付けない**。
+5. メンテナンス中のCloudflare経由の動作確認と、想定外停止時に元へ戻す手段を用意した。戻した後にもLANの直接APIが公開される点は意識する。
+
+適用時はバックアップ・事前検査の後、対象サービスだけを個別に再作成して確認する。`docker compose down`、全サービス一括再作成、依存するrfriends3ジョブの停止や録音予約操作は行わない。
+
+## 受け入れ条件
+
+- 公開URLからAccess認証を経てホーム、番組表、予約一覧が動く。
+- LANからNASの`3001`、`8001`へ直接TCP接続できない。IPv4／IPv6、その他の公開ドメインとリバースプロキシ迂回路は別途検査する。
+- `radioflix-tunnel`には想定した2コンテナのみが参加する。
+- `restricted-audit`が14項目すべてPASSする。これはDocker内部の検査であり、外部からの到達性を完全に証明するものではない。
+- 録音予約とTimefree書き込みはどちらも無効のまま。実予約・毎週録音の運用試験は別工程。
+
+このファイルとCompose候補は**未デプロイ**。NASへアクセスするGitHubの監査SSH鍵は読み取り専用のため、デプロイ権限に転用しない。
