@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/nas-connectivity.yml
       - .github/workflows/nas-audit-tests.yml
+      - docker-compose.private-ingress.yml
       - scripts/nas/**
       - docs/radioflix-nas-readonly-audit.md
 
@@ -28,6 +29,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends openssh-server
+      - name: Require Docker Compose for ingress merge validation
+        run: docker compose version
       - name: Exercise restricted audit and fail-closed guards
         run: python -m unittest discover -s scripts/nas/tests -v
       - name: Exercise real OpenSSH forced-command boundary on loopback
