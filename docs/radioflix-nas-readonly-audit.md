@@ -1,10 +1,14 @@
-# NAS制約付き監査（読み取り専用・第2段階）
+# NAS制約付き監査（隔離SSHサービス・第2段階）
 
 ## 第1段階との違い
 
-`nas-connectivity.yml` はTailscaleからNASのTCP/22に到達できることまで確認済み。**SSH認証成功・構成監査はまだ未確認**。
+`nas-connectivity.yml` の Tailscale と NAS TCP/22 到達確認は成功済み。2026-11-29の初回 `restricted-audit` はSSH認証後、`radioflix-audit-v1: command not found` で停止した。**Dockerの監査自体は実行されていない**。
 
-この段階では、管理者が事前にインストールした固定の監査プログラムだけを、専用SSH鍵の `authorized_keys` forced-command で起動できるようにする。GitHub-hosted runnerは新しいSSH秘密鍵を保護付きEnvironmentから受け取るが、任意のSSHコマンドやDocker書き込みは許可しない。結果のJSONはrunner内の一時ファイルだけに置き、公開Actionsログには固定の判定項目（PASS／NEEDS ACTION）だけを出す。既存Tailscale OIDCの信頼条件が**ワークフローファイル名まで固定**されているため、新規ワークフローは作らず、既存 `nas-connectivity.yml` に `restricted-audit` モードを追加する。既定の `tcp-only` は従来どおりSSHログインをしない。
+原因はUGREEN NAS標準の `/etc/ssh/force_command.sh`。グローバル `ForceCommand` が `authorized_keys` の `command=` を上書きし、管理者 `kool-fox` には元のSSHコマンドを実行させる。**公開鍵の `restrict` だけでは任意の非対話コマンドを禁止できない**。Tailscale SSHは無効（`RunSSH: false`）。監査鍵の登録は、`~/.ssh/authorized_keys` から `~/.ssh/authorized_keys.radioflix-disabled` へ退避済み（`AUDIT_KEY_DISABLED`）。旧経路での `restricted-audit` は再実行しない。
+
+代わりに、NAS標準SSH（TCP/22）とは別の OpenSSH デーモンを、**NAS自身のTailscale IPv4上のTCP/2222にだけ**起動する。このデーモンはUGOSの設定を `Include` せず、固定のroot所有監査プログラムを `ForceCommand` で強制する。公開鍵は専用のroot所有ファイルだけに置き、標準SSHの `authorized_keys` には戻さない。パスワード・PTY・転送・SFTPを禁止する。
+
+GitHub-hosted runnerは保護付きEnvironmentの既存の監査SSH秘密鍵を使うが、TCP/2222で拒否用の任意コマンドを最初に送り、**監査プログラムが明示的に拒否したこと**を確認してから固定監査を行う。JSONはrunner内の一時ファイルに限り、ログには14項目のPASS／NEEDS ACTIONだけを出す。Tailscale OIDCの既存信頼条件はワークフローファイル名まで固定されているため、新規ワークフローは作らず `nas-connectivity.yml` を変更する。`tcp-only`（標準TCP/22、ログインなし）は変更しない。
 
 ## 監査の内容
 
@@ -20,23 +24,23 @@
 
 PRでは、NAS接続資格情報を一切付与しない `.github/workflows/nas-audit-tests.yml` が監査用単体テストをPython 3.14で実行する。
 
-## 初回セットアップ（まだ実施していない）
+## 導入前の条件と停止点（NAS適用は未実施）
 
-1. NAS管理者が公開済みの監査スクリプトの**固定コミット内容を確認**し、NASに root 所有・一般ユーザー編集不可で `/usr/local/libexec/radioflix-readonly-audit.py` として設置する。既存のNASチェックアウトは未コミット変更を持つため、無条件に `git pull` しない。Python3とDocker CLIの動作を確認する。
-2. 管理者の信頼できる端末で**監査専用のEd25519鍵ペア**を新規作成し、秘密鍵は他用途に流用せず、GitHub Environment `radioflix-nas-readonly` の `RADIOFLIX_NAS_AUDIT_SSH_KEY` secretだけに登録する。**鍵をチャット、PR、ログに貼らない**。NAS側の公開鍵は以下のように `kool-fox` の `~/.ssh/authorized_keys` に1行追加する。`<監査用公開鍵>` は実際の公開鍵全文に置換する。
+1. `scripts/nas/isolated_audit_sshd.py` はデフォルトで**読み取り専用のpreflight**。`--apply` を明示しない限りsystemdやSSHファイルを変更しない。公開PRのコードをNASで自動実行しない。NAS作業は別承認とし、レビュー済みの固定コミットから取得してハッシュを検証してから使う。NASチェックアウトの未コミット変更は保持し、無条件の `git pull` を行わない。
+2. preflightはTailscaleコンテナの `network_mode=host`、Tailscale IPv4のホスト割り当て、root所有の監査スクリプトの固定SHA256、UGOS SSHでの監査鍵の非登録、退避済み公開鍵の指紋と制限、NASのホストED25519指紋を照合する。いずれか不一致なら停止する。監査鍵や秘密値を画面に出さない。
+3. `--apply` は新しい `/etc/ssh/radioflix-audit/` の設定・公開鍵と `/etc/systemd/system/radioflix-audit-sshd.service` だけを作成し、専用サービスを起動する。UGOS既存の `/etc/ssh/sshd_config`、`force_command.sh`、TCP/22、Docker構成は変更しない。別デーモンは `ListenAddress` にTailscale IPv4だけを指定し、`AllowUsers kool-fox`、公開鍵認証のみ、独立した `AuthorizedKeysFile`、Python監査の `ForceCommand`、転送・PTY禁止を設定する。
+4. Tailscale管理者は `tag:radioflix-ci` → NAS **TCP/2222**の許可を追加し、既存の**TCP/22**許可も拒否確認のため維持する。Actionsは標準SSH（22番）で監査鍵の公開鍵認証が拒否されることを確認してから、専用SSH（2222番）で監査を実行する。標準SSHへの認証が成功したり、TCP/22に到達できなかったりすれば安全側に停止する。LANから `192.168.0.7:2222` に到達できないことも実機で確認する。既存のEnvironment承認制、`main`限定、OIDCクレームは変更しない。`RADIOFLIX_NAS_AUDIT_SSH_KEY` の秘密値はチャット・ログ・PRに出さず、再登録も不要。
+5. NAS管理者が明示承認した後、上記のpreflight → `--apply` → `sshd -T` → TCP/2222の拒否試験と正常監査 → TCP/22で同じ鍵が**認証拒否**されることを確認する。不正な要求が成功したら専用サービスを停止してワークフローは実行しない。TCP/2222のホスト鍵を独立に確認して指紋照合する。
+6. すべて通過後に、GitHub Actions `NAS connectivity preflight (read-only)` を `main`・`restricted-audit` で手動起動し、Environment承認後に拒否プローブと14項目監査を実施する。NASのデプロイや予約書き込み有効化とは別承認。
 
-   ```text
-   restrict,command="/usr/bin/python3 -I /usr/local/libexec/radioflix-readonly-audit.py" ssh-ed25519 <公開鍵のBase64部分> radioflix-ci-audit
-   ```
+### 切り戻し
 
-   `restrict` はPTY、ポート転送、agent転送等を禁止する。コマンドは `SSH_ORIGINAL_COMMAND=radioflix-audit-v1` の完全一致を必要とする。インストール先がroot所有であることを必ず確認し、`kool-fox` が監査スクリプトを編集できないようにする。既存のauthorized_keys行を削除・置換しない。
-3. GitHub Environment `radioflix-nas-readonly` のレビュアー必須・main限定・自己承認可の設定を維持する。Tailscale OIDC権限は `tag:radioflix-ci` とNAS TCP/22への既存最小許可のみ。SSH host keyは初回のSSH接続で確認したEd25519指紋に固定しており、NASのコンソールで実キーとの一致を再確認する。**不一致なら鍵を受け入れず停止**。
-4. PRのCIと内容の確認後にmainへマージし、GitHub Actionsから `NAS connectivity preflight (read-only)` を手動実行して `restricted-audit` を選ぶ。Environmentの承認後にだけ一時SSH認証が行われる。秘密鍵やNAS上のDockerデータはArtifactsに保存しない。`tcp-only` はこれまでどおり接続確認だけを実施する。
+レビュー済みの同じインストーラーをNASで `sudo python3 isolated_audit_sshd.py --rollback` として起動する。**専用の** `radioflix-audit-sshd.service` だけを停止・自動起動解除し、公開鍵・設定は回復のため保持する。UGOS標準SSHとパスワードログインは変更しない。もし `--apply` が途中で失敗したら手動でUGOSのSSH設定を編集せず、専用サービスの状態と出力を確認する。
 
 ## 期待される初回結果と停止条件
 
 直近の管理者報告ではfrontend `3001`、backend `8001`がLANへ公開されたまま。backendとTimefree workerのCompose参照に欠落した一時ファイルもある。よって**初回の監査全項目PASSは期待しない**。ジョブが `NEEDS ACTION` を示した場合は安全に失敗して停止する。既存ポート閉鎖やコンテナ再作成を自動実行するものではない。
 
-この手順を採用する前に、秘密鍵の取り扱い、専用SSHユーザー・権限、root所有のforced-commandスクリプトの保全をレビューする。DockerソケットへアクセスできるNASユーザーは強い権限を持つため、専用鍵の持つ権限を**forced-command以外には広げない**。
+この手順を採用する前に、秘密鍵の扱い、専用ポートのtailnet境界、root所有のforced-commandとsystemd設定をレビューする。監査プログラムは`docker inspect`権限を必要とし、`kool-fox` のDockerアクセス権限は強い。**万一 `ForceCommand` が働かない場合は任意のDocker操作へつながり得る**ため、拒否プローブを必須としている。専用鍵をUGOS標準SSHに再登録しない。
 
 本番への適用、SSH鍵登録、環境Secret作成、ポート閉鎖、デプロイ、録音予約の書き込み有効化は別の承認とする。

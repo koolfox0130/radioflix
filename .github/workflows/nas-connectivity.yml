@@ -86,7 +86,7 @@ jobs:
               print('NAS TCP/22 is reachable via Tailscale')
           PY
 
-      - name: Run exact forced command and report sanitized checks
+      - name: Verify isolated SSH denies commands and report sanitized audit checks
         if: inputs.mode == 'restricted-audit'
         env:
           NAS_IP: ${{ vars.RADIOFLIX_NAS_TAILSCALE_IP }}
@@ -100,14 +100,19 @@ jobs:
           umask 077
           key=$(mktemp "$RUNNER_TEMP/audit-key.XXXXXX")
           known_hosts=$(mktemp "$RUNNER_TEMP/audit-host.XXXXXX")
+          vendor_hosts=$(mktemp "$RUNNER_TEMP/vendor-host.XXXXXX")
           report=$(mktemp "$RUNNER_TEMP/audit-report.XXXXXX")
-          trap 'rm -f "$key" "$known_hosts" "$report"' EXIT
+          denied_stdout=$(mktemp "$RUNNER_TEMP/audit-denied-stdout.XXXXXX")
+          denied_stderr=$(mktemp "$RUNNER_TEMP/audit-denied-stderr.XXXXXX")
+          trap 'rm -f "$key" "$known_hosts" "$vendor_hosts" "$report" "$denied_stdout" "$denied_stderr"' EXIT
           printf '%s\n' "$AUDIT_PRIVATE_KEY" > "$key"
           ssh-keygen -y -f "$key" > /dev/null
 
-          # ssh-keyscan alone is not trustworthy: compare to the independently
-          # observed NAS host ED25519 fingerprint before accepting the key.
-          ssh-keyscan -4 -T 5 -t ed25519 "$NAS_IP" > "$known_hosts" 2> /dev/null
+          # Port 22 is the UGOS administrator server. Its global ForceCommand
+          # overrides per-key restrictions, so the audit key must never use it.
+          # Port 2222 is a separate sshd bound only to the NAS Tailscale IP.
+          # ssh-keyscan alone is not trustworthy: compare the host fingerprint.
+          ssh-keyscan -4 -T 5 -t ed25519 -p 2222 "$NAS_IP" > "$known_hosts" 2> /dev/null
           lines=$(wc -l < "$known_hosts")
           [[ "$lines" -eq 1 ]] || { echo 'NAS host key response missing or ambiguous'; exit 1; }
           fingerprint=$(ssh-keygen -lf "$known_hosts" -E sha256 | awk '{print $2}')
@@ -116,17 +121,60 @@ jobs:
             exit 1
           }
 
-          timeout 25s ssh -T \
-            -o BatchMode=yes \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$known_hosts" \
-            -o PasswordAuthentication=no \
-            -o KbdInteractiveAuthentication=no \
-            -o ForwardAgent=no \
-            -o PermitLocalCommand=no \
-            -o ConnectTimeout=5 \
-            -i "$key" "kool-fox@$NAS_IP" radioflix-audit-v1 > "$report"
+          # A dedicated audit key must not also grant shell access via UGOS
+          # TCP/22. Use a harmless `true` and REQUIRE authentication refusal.
+          # Keep port 22 reachable for this negative proof; never log output.
+          ssh-keyscan -4 -T 4 -t ed25519 -p 22 "$NAS_IP" > "$vendor_hosts" 2> /dev/null || {
+            echo 'Vendor SSH cannot be independently checked; audit refused'
+            exit 1
+          }
+          [[ $(wc -l < "$vendor_hosts") -eq 1 ]] || { echo 'Ambiguous vendor SSH host identity'; exit 1; }
+          vendor_fingerprint=$(ssh-keygen -lf "$vendor_hosts" -E sha256 | awk '{print $2}')
+          [[ "$vendor_fingerprint" == "$fingerprint" ]] || { echo 'Vendor SSH host identity changed'; exit 1; }
+          set +e
+          timeout 10s ssh -v -T -F /dev/null -p 22 \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vendor_hosts" \
+            -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+            -o ConnectTimeout=5 -i "$key" "kool-fox@$NAS_IP" true \
+            > "$denied_stdout" 2> "$denied_stderr"
+          vendor_status=$?
+          set -e
+          if [[ "$vendor_status" -ne 255 ]] || [[ -s "$denied_stdout" ]] || \
+             ! grep -Fq 'Permission denied (' "$denied_stderr" || \
+             grep -Fq 'Authenticated to ' "$denied_stderr"; then
+            echo 'Audit key is not proven rejected by vendor SSH; audit refused'
+            exit 1
+          fi
+
+          ssh_args=(
+            -T -F /dev/null -p 2222
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o PreferredAuthentications=publickey
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$known_hosts"
+            -o PasswordAuthentication=no
+            -o KbdInteractiveAuthentication=no
+            -o ForwardAgent=no
+            -o PermitLocalCommand=no
+            -o ConnectTimeout=5
+            -i "$key" "kool-fox@$NAS_IP"
+          )
+
+          # The probe has to reach the root-owned forced audit script and be
+          # refused with its exact exit status. If the ordinary UGOS shell
+          # executes a command instead, the audit MUST stop before Docker reads.
+          set +e
+          timeout 15s ssh "${ssh_args[@]}" radioflix-audit-denial-probe > "$denied_stdout" 2> "$denied_stderr"
+          denied_status=$?
+          set -e
+          if [[ "$denied_status" -ne 2 ]] || [[ -s "$denied_stdout" ]] || ! grep -Fxq 'Audit command refused' "$denied_stderr"; then
+            echo 'Isolated SSH forced-command boundary not verified; audit refused'
+            exit 1
+          fi
+
+          timeout 25s ssh "${ssh_args[@]}" radioflix-audit-v1 > "$report"
 
           # Never echo the remote JSON, Docker env, image details or host paths
           # into a public repository's workflow logs or artifacts.
@@ -158,7 +206,7 @@ jobs:
                   output.write(f'{name}: {"PASS" if checks[name] else "NEEDS ACTION"}\n')
           with open(__import__('os').environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               summary.write('### Restricted NAS safety audit\n')
-              summary.write('SSH forced-command probe only; no deployment or writes.\n\n')
+              summary.write('Isolated TCP/2222 SSH forced-command verified; no deployment or writes.\n\n')
               for name in sorted(checks):
                   summary.write(f'- {name}: {"PASS" if checks[name] else "NEEDS ACTION"}\n')
           if not all(checks.values()):
