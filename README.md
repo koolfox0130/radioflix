@@ -177,7 +177,7 @@ RADIOFLIX_TEST_PHP_COMMAND='["docker","run","--rm","--network=none","--read-only
 
 ## GitHub Actions CI
 
-`main` 向けのPRの作成・更新と、`main` へのpushでCIが実行されます。GitHub-hosted Ubuntu上で、バックエンド、フロントエンド、ブラウザーの3ジョブを実行します。トークン権限はリポジトリの読み取りに限定し、予約とタイムフリーの書き込みゲートを無効にします。
+`main` 向けのPRの作成・更新と、`main` へのpushでCIが実行されます。GitHub-hosted Ubuntu上で、バックエンド、フロントエンド、ブラウザーの3つの検証ジョブを実行します。検証ジョブのトークン権限はリポジトリの読み取りに限定し、予約とタイムフリーの書き込みゲートを無効にします。
 
 - **バックエンド**　Python 3.14、PHP CLI、FFmpegで `unittest` 全件を実行します。PHPドライバーは模擬 `at/atq/atrm` を使用し、最低10件の成功を要求します。専用PHP・ソースが必要なタイムフリーの実ダウンローダー試験1件だけを例外とし、予定外のスキップはCIを失敗させます。
 - **フロントエンド**　Node.js 24と `npm ci` で依存関係を揃え、TypeScript型チェック、ESLint、本番ビルドを実行します。
@@ -207,3 +207,12 @@ node tests/reservations-ui.mjs
 node tests/schedule-ui.mjs
 node tests/playback-navigation-ui.mjs
 ```
+
+### Dockerイメージの検証・発行（NASへの反映なし）
+
+- PRでは、3つの検証ジョブが成功した場合にバックエンド・フロントエンドの `linux/amd64` イメージをビルド確認します。レジストリには送信しません。
+- `main` へのpushでは、3つの検証ジョブの成功後にGitHub-hosted runnerからGitHub Container Registry（GHCR）へ2つのイメージを発行します。この発行ジョブだけに `packages: write` を与え、標準の `GITHUB_TOKEN` を使用します。NAS用資格情報は使いません。
+- タグは `ghcr.io/koolfox0130/radioflix-backend:sha-<commit>` と `ghcr.io/koolfox0130/radioflix-frontend:sha-<commit>` です。タグだけをデプロイの識別子にせず、実際のイメージダイジェストを取得します。
+- 各成功実行の `radioflix-images-<commit>` アーティファクトに `release-images.json` を保存します。中にはcommit SHAと、`@sha256:...` 形式のバックエンド・フロントエンドの参照先が入ります。反映時にはこの固定参照を使います。
+- **イメージ発行は本番デプロイではありません。** NASのCompose、コンテナ、予約データ、Gateway、rfriends3、Cloudflare Accessは変更しません。GHCRのパッケージ公開範囲・NASからの読み取り権限は本番反映前に個別確認します。
+- NASへの反映は別Phaseです。既存の稼働Compose・ポート公開・ボリューム・予約ゲートと、バックアップ・復旧方法を実機で確認したうえで、手動承認を必須とするデプロイ手順を追加します。公開リポジトリにNASの自己ホストランナーを直接登録しません。`RFRIENDS_ENABLE_WRITES=0` を維持し、書き込み有効化と実予約試験には別承認が必要です。
