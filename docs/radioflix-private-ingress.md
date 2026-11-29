@@ -15,6 +15,22 @@
 
 `cloudflared` は別のComposeプロジェクト。NAS側に既に作成された `/home/kool-fox/Docker/cloudflared/docker-compose.radioflix-tunnel.yml` が永続ファイルとして存在し、元Composeと合わせたconfigのネットワーク定義が検証済みという報告がある。ただし稼働中コンテナのComposeラベルはこの追加ファイルをまだ指していない。Cloudflare Tunnelは他サービスにも使われるため、今回の目的で再作成しない。
 
+## 読み取り専用の再作成前検査
+
+`scripts/nas/ingress_preflight.py` は稼働中コンテナとCompose候補を照合する補助ツール。**DockerのinspectとComposeのconfigだけ**を使い、秘密値・生のCompose JSON・イメージID・ホストマウント元を標準出力へ出さない。コンテナの再作成や予約処理は実行しない。
+
+NASにこのPRのファイルが**安全な方法で反映されてから**、RadioFlixのリポジトリで次を実行する。
+
+```bash
+python3 -I scripts/nas/ingress_preflight.py --root .
+```
+
+検証済みのイメージダイジェストを指定した永続Composeオーバーレイが別途用意されている場合のみ、`--image-overlay` にそのパスを指定する。現状のベースComposeにはfrontendのイメージ固定がないので、ダイジェストを指定せず検査するとイメージ検査は意図的に失敗する。
+
+このツールはコンテナ起動、予約・Timefreeの書き込み停止、公開ポートの候補設定、Tunnelネットワーク、backend/workerの**マウント先と読み取り専用モード**、参照元Composeの存在、backend/frontendのイメージ一致を確認する。**マウント元の実体、環境の全値、Linux権限、アクティブな予約・atキュー、バックアップの復元可能性までは検証しない**。全項目PASSでもデプロイを許可しないし、無条件にコンテナを再作成してはならない。
+
+監査用SSHはroot管理の固定コマンド専用で、この新しいPythonツールを任意に起動する権限は与えない。実機での事前検査を自動化するには、別途レビュー・承認された限定的な読み取り経路が必要。
+
 ## 本番適用の停止条件
 
 以下のいずれかが未確認なら、**NASのコンテナ再作成はしない**。
