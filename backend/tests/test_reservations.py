@@ -12,10 +12,13 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from radioflix.adapters.rfriends import RfriendsAdapter, normalized_title
 from radioflix.adapters import rfriends_gateway as gateway
+from radioflix.api.reservations import reservation_router
 from radioflix.database.reservations import ReservationStore
 from radioflix.schemas.reservations import Broadcast, JST, RecordingError
 from radioflix.services.reservation_service import ReservationService
@@ -369,6 +372,29 @@ class WeeklySubscriptionTests(unittest.TestCase):
         self.assertEqual(first["state"], "cancelled")
         self.assertEqual(second["state"], "cancelled")
         self.assertEqual([job["id"] for job in self.adapter.cancels], [occurrence["jobs"][0]["id"]])
+
+    def test_once_cancel_rejects_weekly_occurrence_without_changing_its_job(self):
+        subscription = self.subscribe()
+        reservation_id = subscription["current_reservation_id"]
+        app = FastAPI()
+        app.include_router(reservation_router(self.service, self.programs))
+        token = secrets.token_urlsafe(32)
+        token_file = Path(self.temp.name) / "write-token"
+        token_file.write_text(token)
+        with patch.dict(os.environ, {"RADIOFLIX_WRITE_TOKEN_FILE": str(token_file)}):
+            with TestClient(app) as client:
+                response = client.delete(f"/api/reservations/{reservation_id}",
+                                         headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], {
+            "code": "mode_conflict",
+            "message": "毎週録音の放送回です。毎週録音一覧から解除してください。",
+        })
+        self.service.reconcile()
+        self.assertEqual(self.service.list()[0]["state"], "active")
+        self.assertEqual(self.service.list_subscriptions()[0]["current_reservation_id"], reservation_id)
+        self.assertEqual(len(self.adapter.creates), 1)
+        self.assertEqual(self.adapter.cancels, [])
 
     def test_running_occurrence_is_not_claimed_cancelled(self):
         subscription = self.subscribe()

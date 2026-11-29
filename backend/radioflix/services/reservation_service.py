@@ -195,6 +195,8 @@ class ReservationService:
             row = db.execute("SELECT * FROM reservations WHERE id=?", (reservation_id,)).fetchone()
             if row is None:
                 raise RecordingError("not_found", "予約が見つかりません。")
+            if row["subscription_id"]:
+                raise RecordingError("mode_conflict", "毎週録音の放送回です。毎週録音一覧から解除してください。")
             if row["state"] in ("cancelled", "completed"):
                 return next(item for item in self.store.listing(db) if item["id"] == reservation_id)
             # Intent survives a crash, and prevents the periodic task creating the next week.
