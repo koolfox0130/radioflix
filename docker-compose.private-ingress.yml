@@ -1,0 +1,21 @@
+# RadioFlix ingress via the existing radioflix-tunnel Docker network.
+#
+# Append after docker-compose.yml, docker-compose.rfriends.yml,
+# docker-compose.timefree-disabled.yml and the validated release image overlay.
+# Requires a separate, persistent cloudflared Compose network declaration.
+# Do not apply to production until the running images, mounts, environment,
+# and rollback procedure have been checked against the effective Compose model.
+services:
+  frontend:
+    ports: !reset []
+    networks:
+      default: {}
+      radioflix-tunnel: {}
+
+  backend:
+    ports: !reset []
+
+networks:
+  radioflix-tunnel:
+    external: true
+    name: radioflix-tunnel
