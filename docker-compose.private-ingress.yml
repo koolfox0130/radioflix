@@ -1,0 +1,21 @@
+# Optional production ingress closure: append after the base, rfriends,
+# Timefree-disabled and verified image overlays. Do not apply while running
+# containers still reference missing temporary Compose files; first inventory
+# the exact image IDs, mounts, environment and rollback path on the NAS.
+#
+# Cloudflare Tunnel already reaches the frontend on radioflix-tunnel.
+# Neither the frontend nor the backend needs a host-published port.
+services:
+  frontend:
+    ports: !reset []
+    networks:
+      default: {}
+      radioflix-tunnel: {}
+
+  backend:
+    ports: !reset []
+
+networks:
+  radioflix-tunnel:
+    external: true
+    name: radioflix-tunnel
