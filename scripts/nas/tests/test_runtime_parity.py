@@ -1,0 +1,143 @@
+"""Read-only, redacted comparison with the persistent NAS Compose files."""
+
+from contextlib import redirect_stdout
+import importlib.util
+from io import StringIO
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "runtime_parity.py"
+SPEC = importlib.util.spec_from_file_location("runtime_parity", SCRIPT)
+parity = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(parity)
+
+
+def fixture():
+    image = {"Config": {"Env": ["PATH=/bin", "BASE=one"], "User": "", "Cmd": ["run"]}}
+    live = {
+        "Image": "sha256:live", "State": {"Running": True},
+        "Config": {"User": "", "Env": ["PATH=/bin", "BASE=one", "RFRIENDS_ENABLE_WRITES=0", "TOKEN=do-not-echo"], "Cmd": ["run"]},
+        "HostConfig": {"ReadonlyRootfs": False, "Privileged": False,
+                       "RestartPolicy": {"Name": "unless-stopped"}, "NetworkMode": "radioflix_default"},
+        "NetworkSettings": {"Networks": {"radioflix_default": {}, "local-ai-lab": {}}},
+        "Mounts": [
+            {"Type": "bind", "Destination": "/recordings", "Source": "/sensitive/recordings", "RW": False},
+            {"Type": "volume", "Destination": "/data", "Name": "radioflix_radioflix-reservations", "RW": True},
+        ],
+    }
+    service = {
+        "image": "radioflix-backend", "environment": {"RFRIENDS_ENABLE_WRITES": "0", "TOKEN": "do-not-echo"},
+        "restart": "unless-stopped", "networks": {"default": None, "local-ai-lab": None},
+        "volumes": [
+            {"type": "bind", "target": "/recordings", "source": "/sensitive/recordings", "read_only": True},
+            {"type": "volume", "target": "/data", "source": "radioflix-reservations"},
+        ],
+    }
+    model = {
+        "name": "radioflix", "services": {"backend": service, "timefree-worker": service},
+        "networks": {"default": {"name": "radioflix_default"}, "local-ai-lab": {"name": "local-ai-lab"}},
+        "volumes": {"radioflix-reservations": {"name": "radioflix_radioflix-reservations"}},
+    }
+    return live, image, service, model
+
+
+class RuntimeParityTests(unittest.TestCase):
+    def test_identical_inputs_pass_bounded_checks(self):
+        live, image, service, model = fixture()
+        with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
+            checks = parity.evaluate(live, image, service, model, Path("/nas"))
+        self.assertEqual(set(checks.values()), {True})
+
+    def test_environment_difference_does_not_print_secret(self):
+        live, image, service, model = fixture()
+        service["environment"]["TOKEN"] = "different"
+        with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
+            checks = parity.evaluate(live, image, service, model, Path("/nas"))
+        self.assertFalse(checks["declared_environment_matches"])
+        self.assertFalse(checks["no_extra_environment"])
+        self.assertNotIn("do-not-echo", str(checks))
+
+    def test_unexpected_environment_from_disappeared_overlay_detected(self):
+        live, image, service, model = fixture()
+        live["Config"]["Env"].append("VANISHED_OVERRIDE=secret")
+        with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
+            checks = parity.evaluate(live, image, service, model, Path("/nas"))
+        self.assertTrue(checks["declared_environment_matches"])
+        self.assertFalse(checks["no_extra_environment"])
+
+    def test_mount_source_and_permission_changes_are_detected(self):
+        live, image, service, model = fixture()
+        service["volumes"][0]["source"] = "/sensitive/wrong"
+        with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
+            checks = parity.evaluate(live, image, service, model, Path("/nas"))
+        self.assertFalse(checks["mount_sources_and_modes_match"])
+        service["volumes"][0]["source"] = "/sensitive/recordings"
+        service["volumes"][0]["read_only"] = False
+        with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
+            checks = parity.evaluate(live, image, service, model, Path("/nas"))
+        self.assertFalse(checks["mount_sources_and_modes_match"])
+
+    def test_worker_sandbox_change_is_detected(self):
+        live, image, service, model = fixture()
+        live["HostConfig"]["ReadonlyRootfs"] = True
+        service["read_only"] = True
+        service["cap_drop"] = ["ALL"]
+        with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
+            checks = parity.evaluate(live, image, service, model, Path("/nas"))
+        self.assertFalse(checks["security_settings_match"])
+
+    def test_unknown_or_duplicate_env_fails_closed(self):
+        live, image, service, model = fixture()
+        live["Config"]["Env"].append("TOKEN=another")
+        self.assertEqual(parity.env_matches(live, image, service), (False, False))
+        self.assertIsNone(parity.unique_env(["BROKEN", "SAFE=1"]))
+
+    def test_network_mismatch_is_detected(self):
+        live, image, service, model = fixture()
+        live["NetworkSettings"]["Networks"]["unexpected"] = {}
+        self.assertFalse(parity.network_matches(live, service, model))
+
+    def test_main_only_runs_inspect_and_compose_config_no_mutations_or_secret_output(self):
+        live, image, service, model = fixture()
+        commands = []
+
+        def fake(command, root):
+            commands.append(command)
+            if command[-3:] == ["config", "--format", "json"]:
+                return model
+            if command[:3] == ["docker", "container", "inspect"]:
+                return [live]
+            if command[:3] == ["docker", "image", "inspect"]:
+                if command[-1] == "radioflix-backend":
+                    return [{"Id": "sha256:live"}]
+                return [image]
+            self.fail("unexpected subprocess")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in parity.COMPOSE_FILES:
+                Path(tmp, name).touch()
+            output = StringIO()
+            with mock.patch.object(parity, "inspect_json", side_effect=fake):
+                with redirect_stdout(output):
+                    self.assertEqual(parity.main(["--root", tmp]), 0)
+        self.assertIn("read_only: true", output.getvalue())
+        self.assertIn("deployment_authorized: false", output.getvalue())
+        self.assertNotIn("TOKEN", output.getvalue())
+        self.assertNotIn("/sensitive/", output.getvalue())
+        self.assertEqual(sum(command[:3] == ["docker", "container", "inspect"] for command in commands), 2)
+        self.assertTrue(all(command[:2] in (["docker", "container"], ["docker", "image"], ["docker", "compose"])
+                            for command in commands))
+
+    def test_missing_compose_inputs_do_not_probe_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(parity, "inspect_json") as docker:
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(parity.main(["--root", tmp]), 2)
+            docker.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

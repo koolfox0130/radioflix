@@ -19,9 +19,21 @@
 
 `scripts/nas/runtime_inventory.py` は、**古いNASチェックアウトからでも単体実行できる**標準ライブラリのみのスナップショット取得ツール。Dockerの固定コンテナ5件に対する`docker container inspect`だけを実行し、現在のイメージID、公開ポートの種別、対象マウントのRO状態、既知ネットワーク、Compose参照ファイルの存在と、書き込みゲートの限定値を1つのJSONに集約する。秘密の環境値・ホストマウント元・SSH鍵・tokenマウント先・未知のDockerラベルやネットワーク名は出力しない。
 
+2026-11-29にNAS上で実行したこの読み取り専用スナップショットでは、frontend/backend/gateway/worker/rfriends3の5件が稼働し、backend/gateway/workerのrfriends書き込み0、backend/workerのTimefree書き込み0、worker boot disabledを確認した。backendとworkerのCompose参照は、それぞれ1件の消失した一時ファイルを含む。frontendの3001番、backendの8001番、およびrfriends3の8000番は全インターフェースに公開されている（IPv4/IPv6の重複表示あり）。ここで確認したのは公開バインドであり、インターネット側からの到達性ではない。rfriends3の8000番を変更する場合は別途依存先・管理経路を調査する。スナップショットは実機に変更を加えていない。
+
 出力にはNASの稼働構成が含まれるため、**公開IssueやPRのコメント、GitHub Actionsログに貼り付けない**。NAS管理者が確認してから非公開の作業セッションへ渡す。Docker・録音・Compose・公開経路は一切変更せず、デプロイ承認フラグも常にfalseとなる。ソースをダウンロードする場合はレビュー済みの固定コミットから取得し、SHA256を照合してから実行すること。NASに現存する古い`main`や秘密鍵を更新する必要はない。
 
 `scripts/nas/ingress_preflight.py` は稼働中コンテナとCompose候補を照合する補助ツール。**DockerのinspectとComposeのconfigだけ**を使い、秘密値・生のCompose JSON・イメージID・ホストマウント元を標準出力へ出さない。コンテナの再作成や予約処理は実行しない。
+
+`scripts/nas/runtime_parity.py` は**消失した一時Composeの影響を絞り込む**ため、現在稼働するbackend/workerと、NASに存在する3つの永続Composeファイルだけを比較する単体の読み取り専用診断。イメージ参照先、環境値の一致（イメージ既定値を考慮）、マウント元と読み書きモード、コマンド、主要セキュリティ設定、ネットワークを項目別にPASS/NEEDS ACTIONで示す。秘密値・実際のイメージID・マウント元は出力しない。比較結果は再作成許可を意味せず、CPU/メモリ制限、Linux権限、`tmpfs`、永続化済みの全設定・リリースとバックアップの照合を代替しない。デプロイ前には不足項目を別途検査する。
+
+このスクリプトは既存のNASチェックアウトに置かず、改ざん検証済みの固定GitHubコミットから一時ファイルへ取得した場合でも、次のように呼び出せる。
+
+```bash
+python3 -I /path/to/verified/runtime_parity.py --root /home/kool-fox/Share/Radio/radioflix
+```
+
+診断コードの実行にはDocker inspectとCompose configの参照権限が必要。出力するチェック名と結果だけを共有し、`docker inspect` や `docker compose config` の生出力・環境値は共有しない。失敗時にコンテナを再作成したり、消失した一時ファイルを推測で補ったりしない。
 
 NASにこのPRのファイルが**安全な方法で反映されてから**、RadioFlixのリポジトリで次を実行する。
 

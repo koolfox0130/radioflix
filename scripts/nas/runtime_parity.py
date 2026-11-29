@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Read-only comparison of live backend/worker with persistent Compose inputs.
+
+Only prints fixed check names and booleans.  In particular, Docker environment
+values, bind sources, image IDs, paths, and subprocess errors stay on the NAS.
+This is diagnostic evidence, never a deployment approval or recreation plan.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+
+
+COMPOSE_FILES = (
+    "docker-compose.yml", "docker-compose.rfriends.yml",
+    "docker-compose.timefree-disabled.yml",
+)
+TARGETS = {
+    "backend": ("radioflix-backend", "backend"),
+    "worker": ("radioflix-timefree-worker-1", "timefree-worker"),
+}
+
+
+def inspect_json(command: list[str], root: Path) -> object | None:
+    try:
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True,
+                                timeout=30, check=False)
+        if result.returncode:
+            return None
+        return json.loads(result.stdout)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+def one(value: object) -> dict | None:
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        return value[0]
+    return None
+
+
+def unique_env(value: object) -> dict[str, str] | None:
+    if not isinstance(value, list):
+        return None
+    result: dict[str, str] = {}
+    for item in value:
+        if not isinstance(item, str) or "=" not in item:
+            return None
+        name, content = item.split("=", 1)
+        if not name or name in result:
+            return None
+        result[name] = content
+    return result
+
+
+def candidate_env(value: object) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        return None
+    return value
+
+
+def env_matches(live: dict, image: dict | None, service: dict) -> tuple[bool, bool]:
+    actual = unique_env((live.get("Config") or {}).get("Env"))
+    inherited = unique_env(((image or {}).get("Config") or {}).get("Env"))
+    declared = candidate_env(service.get("environment"))
+    if actual is None or inherited is None or declared is None:
+        return False, False
+    return (all(actual.get(k) == v for k, v in declared.items()),
+            actual == (inherited | declared))
+
+
+def mount_signature_runtime(value: object) -> dict[str, tuple[str, str, bool]] | None:
+    if not isinstance(value, list):
+        return None
+    mounts: dict[str, tuple[str, str, bool]] = {}
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        target, kind, read_write = item.get("Destination"), item.get("Type"), item.get("RW")
+        source = item.get("Source") if kind == "bind" else item.get("Name")
+        if not isinstance(target, str) or not target or target in mounts or not isinstance(source, str) or type(read_write) is not bool:
+            return None
+        if kind not in ("bind", "volume"):
+            return None
+        mounts[target] = (kind, str(Path(source).resolve()) if kind == "bind" else source, not read_write)
+    return mounts
+
+
+def mount_signature_compose(service: dict, volume_models: object) -> dict[str, tuple[str, str, bool]] | None:
+    volumes = service.get("volumes")
+    if not isinstance(volumes, list) or not isinstance(volume_models, dict):
+        return None
+    mounts: dict[str, tuple[str, str, bool]] = {}
+    for item in volumes:
+        if not isinstance(item, dict):
+            return None
+        target, kind, source = item.get("target"), item.get("type"), item.get("source")
+        if not isinstance(target, str) or not target or target in mounts or not isinstance(source, str):
+            return None
+        if kind == "bind":
+            source = str(Path(source).resolve())
+        elif kind == "volume":
+            model = volume_models.get(source)
+            if not isinstance(model, dict) or not isinstance(model.get("name"), str):
+                return None
+            source = model["name"]
+        else:
+            return None
+        mounts[target] = (kind, source, item.get("read_only") is True)
+    return mounts
+
+
+def safety_matches(live: dict, service: dict, image: dict | None) -> bool:
+    config, host = live.get("Config") or {}, live.get("HostConfig") or {}
+    image_config = (image or {}).get("Config") or {}
+    user = service.get("user", image_config.get("User", ""))
+    if config.get("User", "") != user:
+        return False
+    if host.get("ReadonlyRootfs") is not (service.get("read_only") is True):
+        return False
+    if (host.get("RestartPolicy") or {}).get("Name") != service.get("restart", "no"):
+        return False
+    if sorted(str(v) for v in host.get("GroupAdd") or []) != sorted(str(v) for v in service.get("group_add") or []):
+        return False
+    if sorted(host.get("CapDrop") or []) != sorted(service.get("cap_drop") or []):
+        return False
+    if sorted(host.get("SecurityOpt") or []) != sorted(service.get("security_opt") or []):
+        return False
+    if host.get("Privileged") is not False:
+        return False
+    return True
+
+
+def network_matches(live: dict, service: dict, model: dict) -> bool:
+    host = live.get("HostConfig") or {}
+    names = (live.get("NetworkSettings") or {}).get("Networks")
+    if not isinstance(names, dict):
+        return False
+    if service.get("network_mode") == "none":
+        return host.get("NetworkMode") == "none" and set(names) in (set(), {"none"})
+    if service.get("network_mode") is not None:
+        return False
+    project = model.get("name")
+    networks = model.get("networks")
+    declared = service.get("networks")
+    if not isinstance(project, str) or not isinstance(networks, dict) or not isinstance(declared, dict):
+        return False
+    expected = set()
+    for key in declared:
+        net = networks.get(key)
+        if not isinstance(net, dict):
+            return False
+        expected.add(net.get("name", f"{project}_{key}"))
+    return set(names) == expected
+
+
+def image_matches(live: dict, service: dict, root: Path) -> bool:
+    image = service.get("image")
+    if not isinstance(image, str) or not image:
+        return False
+    inspected = one(inspect_json(["docker", "image", "inspect", image], root))
+    return bool(inspected and inspected.get("Id") == live.get("Image"))
+
+
+def evaluate(live: dict | None, image: dict | None, service: dict | None,
+             model: dict | None, root: Path) -> dict[str, bool]:
+    if not isinstance(live, dict) or not isinstance(service, dict) or not isinstance(model, dict):
+        return {key: False for key in (
+            "running", "image_tag_matches", "declared_environment_matches",
+            "no_extra_environment", "mount_sources_and_modes_match",
+            "security_settings_match", "network_matches", "command_matches")}
+    declared_env, exact_env = env_matches(live, image, service)
+    candidate_mounts = mount_signature_compose(service, model.get("volumes"))
+    actual_mounts = mount_signature_runtime(live.get("Mounts"))
+    configured_command = service.get("command", ((image or {}).get("Config") or {}).get("Cmd"))
+    return {
+        "running": (live.get("State") or {}).get("Running") is True,
+        "image_tag_matches": image_matches(live, service, root),
+        "declared_environment_matches": declared_env,
+        "no_extra_environment": exact_env,
+        "mount_sources_and_modes_match": actual_mounts is not None and candidate_mounts is not None and actual_mounts == candidate_mounts,
+        "security_settings_match": safety_matches(live, service, image),
+        "network_matches": network_matches(live, service, model),
+        "command_matches": (live.get("Config") or {}).get("Cmd") == configured_command,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only RadioFlix runtime parity diagnostic")
+    parser.add_argument("--root", type=Path, required=True)
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    compose_files = [root / name for name in COMPOSE_FILES]
+    if not all(path.is_file() for path in compose_files):
+        print("STOP: persistent Compose input missing")
+        return 2
+    command = ["docker", "compose"]
+    for path in compose_files:
+        command.extend(("-f", str(path)))
+    model = inspect_json([*command, "config", "--format", "json"], root)
+    success = True
+    for role, (name, service_name) in TARGETS.items():
+        live = one(inspect_json(["docker", "container", "inspect", name], root))
+        image = one(inspect_json(["docker", "image", "inspect", live["Image"]], root)) if live else None
+        services = model.get("services") if isinstance(model, dict) else None
+        service = services.get(service_name) if isinstance(services, dict) else None
+        checks = evaluate(live, image, service, model if isinstance(model, dict) else None, root)
+        for check, passed in sorted(checks.items()):
+            print(f"{role}.{check}: {'PASS' if passed else 'NEEDS ACTION'}")
+            success &= passed
+    print("read_only: true")
+    print("deployment_performed: false")
+    print("deployment_authorized: false")
+    return 0 if success else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
