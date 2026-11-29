@@ -110,7 +110,8 @@ jobs:
 
           # Port 22 is the UGOS administrator server. Its global ForceCommand
           # overrides per-key restrictions, so the audit key must never use it.
-          # Port 2222 is a separate sshd bound only to the NAS Tailscale IP.
+          # Port 2222 is a separate sshd, bound either to the NAS Tailscale
+          # interface or to localhost via Tailscale Docker userspace forwarding.
           # ssh-keyscan alone is not trustworthy: compare the host fingerprint.
           ssh-keyscan -4 -T 5 -t ed25519 -p 2222 "$NAS_IP" > "$known_hosts" 2> /dev/null
           lines=$(wc -l < "$known_hosts")

@@ -19,6 +19,7 @@ import sys
 
 
 PORT = 2222
+LOOPBACK = "127.0.0.1"
 ACCOUNT = "kool-fox"
 CONFIG_DIR = Path("/etc/ssh/radioflix-audit")
 CONFIG_FILE = CONFIG_DIR / "sshd_config"
@@ -65,7 +66,7 @@ def fingerprint(public_key: Path) -> str:
     return parts[1]
 
 
-def tailnet_address() -> str:
+def ssh_listen_address() -> str:
     if run(["docker", "inspect", "-f", "{{.HostConfig.NetworkMode}}", "tailscale"]) != "host":
         raise SetupError("Tailscale is not using host networking")
     addresses = run(["docker", "exec", "tailscale", "tailscale", "ip", "-4"]).splitlines()
@@ -78,11 +79,16 @@ def tailnet_address() -> str:
         raise SetupError("Invalid Tailscale IPv4 address") from exc
     if parsed not in ipaddress.IPv4Network("100.64.0.0/10"):
         raise SetupError("Tailscale address is outside the tailnet range")
-    # This alternate daemon must never bind the LAN address or 0.0.0.0.
+    # The Tailscale Docker image defaults to userspace networking. In that
+    # mode there is no host-side tailscale0 interface: incoming tailnet TCP
+    # connections are forwarded to localhost on the *same* port. Binding
+    # loopback protects the listener against LAN bypasses in either mode.
+    # If the tailnet address is assigned directly, preserve the kernel-mode
+    # binding. Neither branch ever listens on a LAN or wildcard address.
     assigned = run(["ip", "-o", "-4", "addr", "show"])
-    if not re.search(r"(?<![\d.])" + re.escape(address) + r"/\d+\b", assigned):
-        raise SetupError("Tailscale IPv4 is not assigned on the NAS host")
-    return address
+    if re.search(r"(?<![\d.])" + re.escape(address) + r"/\d+\b", assigned):
+        return address
+    return LOOPBACK
 
 
 def audit_authorized_key() -> str:
@@ -132,8 +138,8 @@ def verify_fixed_audit_script() -> None:
 def render_config(address: str) -> str:
     """No Includes: the UGOS-wide ForceCommand must not be imported."""
     parsed = ipaddress.IPv4Address(address)
-    if parsed not in ipaddress.IPv4Network("100.64.0.0/10"):
-        raise SetupError("Non-Tailscale listen address refused")
+    if parsed != ipaddress.IPv4Address(LOOPBACK) and parsed not in ipaddress.IPv4Network("100.64.0.0/10"):
+        raise SetupError("Non-Tailscale and non-loopback listen address refused")
     return f"""# RadioFlix managed isolated audit SSHD; never include UGOS sshd_config.
 Port {PORT}
 AddressFamily inet
@@ -196,7 +202,7 @@ def verify_prerequisites() -> tuple[str, str, str]:
             raise SetupError(f"Required system executable missing: {executable}")
     if not SERVICE_FILE.parent.is_dir():
         raise SetupError("Systemd unit directory not available")
-    address = tailnet_address()
+    address = ssh_listen_address()
     key = audit_authorized_key()
     verify_fixed_audit_script()
     if fingerprint(HOST_KEY.with_suffix(".pub")) != EXPECTED_HOST_FINGERPRINT:
@@ -251,7 +257,7 @@ def apply(address: str, key: str, config: str) -> None:
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "--now", "radioflix-audit-sshd.service"], timeout=25)
     run(["systemctl", "is-active", "--quiet", "radioflix-audit-sshd.service"])
-    print(f"ISOLATED_AUDIT_SSHD_READY: tailnet-only TCP/{PORT}")
+    print(f"ISOLATED_AUDIT_SSHD_READY: listen={address} TCP/{PORT}")
     print("The vendor SSH server was not changed; run negative authentication tests before CI approval")
 
 
@@ -277,7 +283,7 @@ def main() -> int:
         if args.apply:
             apply(address, key, config)
         else:
-            print(f"PREFLIGHT_READY: tailnet-only TCP/{PORT}; no files changed")
+            print(f"PREFLIGHT_READY: listen={address} TCP/{PORT}; no files changed")
             print("Use --apply only after reviewing the change and approving NAS installation")
     except SetupError as exc:
         print(f"STOP: {exc}", file=sys.stderr)
