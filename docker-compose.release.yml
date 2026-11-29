@@ -1,0 +1,16 @@
+# Only use with the base, rfriends and Timefree-disabled Compose files.
+# Image references must come from a verified release-images.json artifact.
+# This overlay does not authorize deployment or enable recording writes.
+services:
+  backend:
+    image: ${RADIOFLIX_BACKEND_IMAGE:?validated backend digest required}
+    environment:
+      RFRIENDS_ENABLE_WRITES: "0"
+      RADIOFLIX_TIMEFREE_ENABLE_WRITES: "0"
+
+  frontend:
+    image: ${RADIOFLIX_FRONTEND_IMAGE:?validated frontend digest required}
+
+  rfriends-gateway:
+    environment:
+      RFRIENDS_ENABLE_WRITES: "0"

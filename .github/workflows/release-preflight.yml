@@ -1,0 +1,122 @@
+name: Release preflight (no NAS deployment)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-preflight.yml
+      - docker-compose.release.yml
+      - scripts/release/**
+      - docs/radioflix-release-preflight.md
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: "Full 40-character main commit SHA from a successful CI publish run"
+        type: string
+        required: true
+      ci_run_id:
+        description: "Successful main CI workflow run ID that published the images"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RFRIENDS_ENABLE_WRITES: "0"
+  RADIOFLIX_TIMEFREE_ENABLE_WRITES: "0"
+
+jobs:
+  validation-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts/release/tests -v
+      - name: Render release Compose with fake image digests (no NAS)
+        env:
+          RADIOFLIX_BACKEND_IMAGE: ghcr.io/koolfox0130/radioflix-backend@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          RADIOFLIX_FRONTEND_IMAGE: ghcr.io/koolfox0130/radioflix-frontend@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        run: |
+          docker compose \
+            -f docker-compose.yml \
+            -f docker-compose.rfriends.yml \
+            -f docker-compose.timefree-disabled.yml \
+            -f docker-compose.release.yml \
+            config --format json > "$RUNNER_TEMP/release-compose.json"
+          python3 - "$RUNNER_TEMP/release-compose.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          from scripts.release.validate_release import validate_compose
+
+          manifest = {
+              "backend": "ghcr.io/koolfox0130/radioflix-backend@sha256:" + "a" * 64,
+              "frontend": "ghcr.io/koolfox0130/radioflix-frontend@sha256:" + "b" * 64,
+          }
+          validate_compose(json.loads(Path(sys.argv[1]).read_text()), manifest)
+          print("Compose safety check passed")
+          PY
+
+  preflight:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: radioflix-release-preflight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate source CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+        run: |
+          [[ "$GITHUB_REPOSITORY" == 'koolfox0130/radioflix' ]]
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}" |
+            jq -e --arg sha "$RELEASE_SHA" \
+              '.name == "CI" and .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main" and .head_sha == $sha and .status == "completed" and .conclusion == "success"' > /dev/null
+      - name: Fetch immutable image manifest from validated CI run
+        uses: actions/download-artifact@v4
+        with:
+          name: radioflix-images-${{ inputs.release_sha }}
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/radioflix-release
+      - name: Validate digests and generate release plan
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          python3 scripts/release/validate_release.py manifest \
+            --file "$RUNNER_TEMP/radioflix-release/release-images.json" \
+            --commit "$RELEASE_SHA" \
+            --env-file "$RUNNER_TEMP/radioflix-release/images.env" \
+            --plan "$RUNNER_TEMP/radioflix-release/release-plan.json"
+      - name: Validate isolated Compose topology (no deploy)
+        run: |
+          docker compose \
+            --env-file "$RUNNER_TEMP/radioflix-release/images.env" \
+            -f docker-compose.yml \
+            -f docker-compose.rfriends.yml \
+            -f docker-compose.timefree-disabled.yml \
+            -f docker-compose.release.yml \
+            config --format json > "$RUNNER_TEMP/radioflix-release/compose-rendered.json"
+          python3 scripts/release/validate_release.py compose \
+            --file "$RUNNER_TEMP/radioflix-release/compose-rendered.json" \
+            --plan "$RUNNER_TEMP/radioflix-release/release-plan.json"
+      - name: Save plan only (no credentials, no NAS actions)
+        uses: actions/upload-artifact@v4
+        with:
+          name: radioflix-preflight-${{ inputs.release_sha }}
+          path: ${{ runner.temp }}/radioflix-release/release-plan.json
+          if-no-files-found: error
+          retention-days: 30
