@@ -17,6 +17,10 @@
 
 ## 読み取り専用の再作成前検査
 
+`scripts/nas/runtime_inventory.py` は、**古いNASチェックアウトからでも単体実行できる**標準ライブラリのみのスナップショット取得ツール。Dockerの固定コンテナ5件に対する`docker container inspect`だけを実行し、現在のイメージID、公開ポートの種別、対象マウントのRO状態、既知ネットワーク、Compose参照ファイルの存在と、書き込みゲートの限定値を1つのJSONに集約する。秘密の環境値・ホストマウント元・SSH鍵・tokenマウント先・未知のDockerラベルやネットワーク名は出力しない。
+
+出力にはNASの稼働構成が含まれるため、**公開IssueやPRのコメント、GitHub Actionsログに貼り付けない**。NAS管理者が確認してから非公開の作業セッションへ渡す。Docker・録音・Compose・公開経路は一切変更せず、デプロイ承認フラグも常にfalseとなる。ソースをダウンロードする場合はレビュー済みの固定コミットから取得し、SHA256を照合してから実行すること。NASに現存する古い`main`や秘密鍵を更新する必要はない。
+
 `scripts/nas/ingress_preflight.py` は稼働中コンテナとCompose候補を照合する補助ツール。**DockerのinspectとComposeのconfigだけ**を使い、秘密値・生のCompose JSON・イメージID・ホストマウント元を標準出力へ出さない。コンテナの再作成や予約処理は実行しない。
 
 NASにこのPRのファイルが**安全な方法で反映されてから**、RadioFlixのリポジトリで次を実行する。
