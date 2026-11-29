@@ -60,8 +60,15 @@ def compose_files_exist(container: dict | None) -> bool:
 def no_published_ports(container: dict | None) -> bool:
     if not container:
         return False
-    bindings = container.get("HostConfig", {}).get("PortBindings") or {}
-    return all(not value for value in bindings.values())
+    host = container.get("HostConfig") or {}
+    mode = host.get("NetworkMode")
+    # Host networking and another container's network namespace can expose
+    # listeners without any PortBindings. Treat unknown modes as unsafe.
+    if not isinstance(mode, str) or not mode or mode == "host" or mode.startswith(("container:", "service:")):
+        return False
+    bindings = host.get("PortBindings") or {}
+    runtime_bindings = (container.get("NetworkSettings") or {}).get("Ports") or {}
+    return all(not value for value in bindings.values()) and all(not value for value in runtime_bindings.values())
 
 
 def is_running(container: dict | None) -> bool:

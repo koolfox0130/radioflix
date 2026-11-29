@@ -14,10 +14,11 @@ audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
 
-def container(*, env=(), ports=None, running=True, readonly=False, compose_files="/exists/compose.yml"):
+def container(*, env=(), ports=None, runtime_ports=None, network_mode="radioflix_default", running=True, readonly=False, compose_files="/exists/compose.yml"):
     return {
         "Config": {"Env": list(env), "Labels": {"com.docker.compose.project.config_files": compose_files}},
-        "HostConfig": {"PortBindings": ports or {}, "ReadonlyRootfs": readonly},
+        "HostConfig": {"PortBindings": ports or {}, "NetworkMode": network_mode, "ReadonlyRootfs": readonly},
+        "NetworkSettings": {"Ports": runtime_ports or {}},
         "State": {"Running": running},
     }
 
@@ -69,6 +70,17 @@ class AuditTests(unittest.TestCase):
         with mock.patch.object(audit, "inspect", return_value=None):
             checks = audit.inspect_checks()
         self.assertEqual(set(checks.values()), {False})
+
+    def test_host_network_cannot_pass_as_closed_without_port_bindings(self):
+        self.assertFalse(audit.no_published_ports(container(network_mode="host")))
+        self.assertFalse(audit.no_published_ports(container(network_mode="container:1234")))
+        self.assertFalse(audit.no_published_ports(container(network_mode="service:frontend")))
+        self.assertFalse(audit.no_published_ports(container(network_mode="")))
+        self.assertTrue(audit.no_published_ports(container(network_mode="radioflix_default")))
+
+    def test_runtime_port_binding_is_checked_too(self):
+        self.assertFalse(audit.no_published_ports(container(runtime_ports={"3000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "3001"}]})))
+        self.assertTrue(audit.no_published_ports(container(runtime_ports={"3000/tcp": None})))
 
     def test_docker_inspection_is_bounded_and_does_not_echo_errors(self):
         response = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="SECRET=private")
