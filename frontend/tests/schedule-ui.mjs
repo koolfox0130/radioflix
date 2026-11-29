@@ -125,12 +125,22 @@ try {
     assert.equal(await page.locator('[aria-label="放送局"] button').count(),3);checks++;
     await page.getByRole("button",{name:"TBSラジオ",exact:true}).click();await page.waitForURL(url=>url.searchParams.get("station")==="TBS");await page.locator("summary").filter({hasText:"TBSラジオ"}).waitFor();assert(seen.at(-1).includes("station=TBS"));checks++;
     await page.getByRole("button",{name:labels[7 + 1],exact:true}).click();await page.waitForURL(url=>url.searchParams.get("date")===offset(1));await page.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();await page.locator("summary").waitFor();assert(seen.at(-1).includes(offset(1)));checks++;
-    const restoredRailScroll=await page.locator('[aria-label="放送日"]').evaluate(el=>el.scrollLeft);
+    const dateRail = page.locator('[aria-label="放送日"]');
+    // The date-change handler centers and saves the rail on an animation frame.
+    await page.waitForFunction(() => {
+      const saved = sessionStorage.getItem(`radioflix-schedule-scroll:${location.search}`);
+      return saved !== null && document.querySelector('[aria-label="放送日"]')?.scrollLeft === Number(saved);
+    });
+    const restoredRailScroll = await dateRail.evaluate(el => el.scrollLeft);
     await page.getByRole("button",{name:labels[7 + 2],exact:true}).click();await page.getByRole("heading",{name:offset(2)+" の番組"}).waitFor();
     await page.goBack();await page.waitForURL(url=>url.searchParams.get("date")===offset(1));await page.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();
     assert.equal(new URL(page.url()).searchParams.get("station"),"TBS");assert.equal(new URL(page.url()).searchParams.get("date"),offset(1));
     assert.equal(await page.getByRole("button",{name:"TBSラジオ",exact:true}).getAttribute("aria-pressed"),"true");
-    assert.equal(await page.locator('[aria-label="放送日"]').evaluate(el=>el.scrollLeft),restoredRailScroll);checks++;
+    // The heading can update before the popstate handler restores the rail.
+    await page.waitForFunction(expected =>
+      document.querySelector('[aria-label="放送日"]')?.scrollLeft === expected,
+    restoredRailScroll, { timeout: 5000 });
+    assert.equal(await dateRail.evaluate(el => el.scrollLeft), restoredRailScroll);checks++;
     await page.goBack();await page.waitForURL(url=>url.searchParams.get("date")===today);await page.getByRole("heading",{name:today+" の番組"}).waitFor();
     assert.equal(new URL(page.url()).searchParams.get("station"),"TBS");assert.equal(await page.getByRole("button",{name:"TBSラジオ",exact:true}).getAttribute("aria-pressed"),"true");checks++;
     await page.goForward();await page.waitForURL(url=>url.searchParams.get("date")===offset(1));await page.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();

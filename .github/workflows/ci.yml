@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  RFRIENDS_ENABLE_WRITES: "0"
+  RADIOFLIX_TIMEFREE_ENABLE_WRITES: "0"
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install PHP CLI and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y php-cli ffmpeg
+          php --version
+          ffprobe -version
+      - name: Install backend test dependencies
+        run: python -m pip install -r backend/requirements-test.txt
+      - name: Run backend tests and enforce skip policy
+        env:
+          PYTHONPATH: backend
+        run: python backend/tests/run_ci.py
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Type check
+        run: npm exec -- tsc --noEmit
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/radioflix-ui" --no-save --no-package-lock playwright@1.65.1
+          "$RUNNER_TEMP/radioflix-ui/node_modules/.bin/playwright" install --with-deps chromium
+          printf 'NODE_PATH=%s\n' "$RUNNER_TEMP/radioflix-ui/node_modules" >> "$GITHUB_ENV"
+      - name: Reservations UI
+        run: node tests/reservations-ui.mjs
+      - name: Schedule UI
+        if: ${{ !cancelled() }}
+        run: node tests/schedule-ui.mjs
+      - name: Playback and navigation UI
+        if: ${{ !cancelled() }}
+        run: node tests/playback-navigation-ui.mjs
