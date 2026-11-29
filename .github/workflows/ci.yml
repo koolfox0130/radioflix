@@ -90,3 +90,101 @@ jobs:
       - name: Playback and navigation UI
         if: ${{ !cancelled() }}
         run: node tests/playback-navigation-ui.mjs
+
+  image-build-check:
+    if: github.event_name == 'pull_request'
+    needs: [backend, frontend, browser]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate backend image build
+        uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          platforms: linux/amd64
+          push: false
+          build-args: |
+            RADIOFLIX_GIT_SHA=${{ github.sha }}
+      - name: Validate frontend image build
+        uses: docker/build-push-action@v7
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          platforms: linux/amd64
+          push: false
+
+  image-publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, frontend, browser]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish backend image
+        id: backend_image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/radioflix-backend:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            RADIOFLIX_GIT_SHA=${{ github.sha }}
+      - name: Build and publish frontend image
+        id: frontend_image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/radioflix-frontend:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Record immutable image references
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          IMAGE_OWNER: ${{ github.repository_owner }}
+          BACKEND_DIGEST: ${{ steps.backend_image.outputs.digest }}
+          FRONTEND_DIGEST: ${{ steps.frontend_image.outputs.digest }}
+        run: |
+          [[ "$BACKEND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$FRONTEND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n \
+            --arg commit "$RELEASE_SHA" \
+            --arg backend "ghcr.io/$IMAGE_OWNER/radioflix-backend@$BACKEND_DIGEST" \
+            --arg frontend "ghcr.io/$IMAGE_OWNER/radioflix-frontend@$FRONTEND_DIGEST" \
+            '{commit: $commit, backend: $backend, frontend: $frontend}' \
+            > release-images.json
+          jq -r '.commit, .backend, .frontend' release-images.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Save release image manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: radioflix-images-${{ github.sha }}
+          path: release-images.json
+          if-no-files-found: error
+          retention-days: 90
