@@ -170,3 +170,36 @@ RADIOFLIX_TEST_PHP_COMMAND='["docker","run","--rm","--network=none","--read-only
 ```
 
 実機試験は別です。既存予約と重ならず、開始まで十分余裕のある番組・日時を利用者と合意してから、単発登録→表示確認→解除、毎週登録→解除、最後に必要なら録音完了まで確認します。毎週の試験ルールを残さないようにしてください。
+
+## GitHub Actions CI
+
+`main` 向けのPRの作成・更新と、`main` へのpushでCIが実行されます。GitHub-hosted Ubuntu上で、バックエンド、フロントエンド、ブラウザーの3ジョブを実行します。トークン権限はリポジトリの読み取りに限定し、予約とタイムフリーの書き込みゲートを無効にします。
+
+- **バックエンド**　Python 3.14、PHP CLI、FFmpegで `unittest` 全件を実行します。PHPドライバーは模擬 `at/atq/atrm` を使用し、最低10件の成功を要求します。専用PHP・ソースが必要なタイムフリーの実ダウンローダー試験1件だけを例外とし、予定外のスキップはCIを失敗させます。
+- **フロントエンド**　Node.js 24と `npm ci` で依存関係を揃え、TypeScript型チェック、ESLint、本番ビルドを実行します。
+- **ブラウザー**　PlaywrightとChromiumで予約、番組表、再生・画面遷移の既存テストを順次実行します。失敗の詳細は該当ステップのログを確認してください。
+
+### ローカルでの再現（Linux）
+
+Python 3.14、PHP CLI、`ffmpeg` と `ffprobe`、Node.js 24を用意し、リポジトリのルートで実行します。
+
+```bash
+export RFRIENDS_ENABLE_WRITES=0 RADIOFLIX_TIMEFREE_ENABLE_WRITES=0 NEXT_TELEMETRY_DISABLED=1
+python3.14 -m venv /tmp/radioflix-ci-venv
+/tmp/radioflix-ci-venv/bin/python -m pip install -r backend/requirements-test.txt
+PYTHONPATH=backend /tmp/radioflix-ci-venv/bin/python backend/tests/run_ci.py
+
+cd frontend
+npm ci
+npm exec -- tsc --noEmit
+npm run lint
+npm run build
+
+ui_tools=$(mktemp -d)
+npm install --prefix "$ui_tools" --no-save --no-package-lock playwright@1.65.1
+"$ui_tools/node_modules/.bin/playwright" install --with-deps chromium
+export NODE_PATH="$ui_tools/node_modules"
+node tests/reservations-ui.mjs
+node tests/schedule-ui.mjs
+node tests/playback-navigation-ui.mjs
+```
