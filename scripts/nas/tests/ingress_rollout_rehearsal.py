@@ -54,6 +54,8 @@ def loopback_ports() -> list[int]:
 
 
 class RolloutRehearsal(unittest.TestCase):
+    maxDiff = None  # The compared models contain only synthetic fixture values.
+
     def test_staged_closure_and_recovery(self):
         # This test intentionally starts and replaces containers. Refuse local
         # use and bind the client to the ephemeral runner's local socket.
@@ -99,7 +101,7 @@ class RolloutRehearsal(unittest.TestCase):
                     volumes=[f"{root / 'recording.txt'}:/fixtures/recording.txt:ro"],
                 )
             services["backend"]["volumes"].append(f"{source}:/fixtures/reservations.sqlite:ro")
-            services["frontend"].update(depends_on=["backend"], networks=["default", "radioflix-tunnel"])
+            services["frontend"].update(depends_on=["backend"], networks={"default": {}, "radioflix-tunnel": {}})
             services["tunnel-probe"]["networks"] = ["radioflix-tunnel"]
             base = root / "baseline.json"
             fixtures = {"services": services, "networks": {"radioflix-tunnel": {
