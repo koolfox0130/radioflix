@@ -31,6 +31,8 @@
 - `command_vs_running_image` と `entrypoint_vs_running_image` は、現在のコンテナとそのイメージの既定値を `SAME` / `DIFFERENT` / `UNKNOWN` で比較する。意図した上書きも `DIFFERENT` になるため、この情報行だけでは終了コードを変えない。引数や値は表示しない。
 - [Docker Composeの仕様](https://docs.docker.com/reference/compose-file/container-spec/#entrypoint)に従い、`null` と明示的な空配列は区別する。起動情報が欠けている場合は一致扱いにしない。不一致や `UNKNOWN` が残る場合、実機の起動引数を推測してComposeを復元しない。
 - [Docker Engine API v1.52](https://github.com/moby/moby/blob/master/api/docs/CHANGELOG.md#v152-api-changes)では、未設定の `Cmd` / `Entrypoint` はイメージ側の `Config` から省略される。診断は有効なイメージ `Config` 内の省略だけを空の既定値として扱い、稼働コンテナ側の項目欠落や不正な型は引き続き `UNKNOWN` とする。イメージの参照先が一致するかどうかは別項目で判定する。
+- `--check-live-image-pins` は、イメージ参照以外の検査がすべて一致した場合に限り、backend/workerの現行ローカルイメージIDと `pull_policy: never` を仮の上書きとして [Composeの標準入力](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/) に渡す。候補ファイルは保存せず、起動・pull・buildは行わない。合成した設定にそれ以外の差分がないことと、両方のイメージIDをローカルで参照できることを `pin_candidate_*` の4項目で示す。
+- 固定候補がすべてPASSでも、元の永続設定には固定が未適用なので `image_tag_matches` は変わらず、元設定の不一致があれば終了コードは引き続き `2` になる。候補のPASSはデプロイ承認や、実際に再作成できることの保証ではない。
 
 このスクリプトは既存のNASチェックアウトに置かず、改ざん検証済みの固定GitHubコミットから一時ファイルへ取得した場合でも、次のように呼び出せる。
 
@@ -40,10 +42,10 @@
   audit_file=$(mktemp /tmp/radioflix-parity.XXXXXX.py)
   trap 'rm -f "$audit_file"' EXIT
   curl -fsSL --max-time 30 \
-    'https://raw.githubusercontent.com/koolfox0130/radioflix/fcbf66e1fa7de6064657ddd7f135b7c694073de8/scripts/nas/runtime_parity.py' \
+    'https://raw.githubusercontent.com/koolfox0130/radioflix/71caa0decbf0476acdc5de6a7ab99209ce7b479a/scripts/nas/runtime_parity.py' \
     -o "$audit_file"
-  printf '%s  %s\n' '6b2ba37b3975e73f50ad104da0160f3333c93c8b54c119aa71c340570e5ac083' "$audit_file" | sha256sum -c
-  python3 -I "$audit_file" --root /home/kool-fox/Share/Radio/radioflix
+  printf '%s  %s\n' '5ac209b805c8a7a8f24606399300d7b03885a302c3df74f2fa7900d9eba2050e' "$audit_file" | sha256sum -c
+  python3 -I "$audit_file" --root /home/kool-fox/Share/Radio/radioflix --check-live-image-pins
 )
 ```
 
