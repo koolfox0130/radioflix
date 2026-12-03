@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -24,10 +25,10 @@ TARGETS = {
 }
 
 
-def inspect_json(command: list[str], root: Path) -> object | None:
+def inspect_json(command: list[str], root: Path, *, input_text: str | None = None) -> object | None:
     try:
         result = subprocess.run(command, cwd=root, capture_output=True, text=True,
-                                timeout=30, check=False)
+                                input=input_text, timeout=30, check=False)
         if result.returncode:
             return None
         return json.loads(result.stdout)
@@ -227,9 +228,43 @@ def evaluate(live: dict | None, image: dict | None, service: dict | None,
     }
 
 
+def image_pin_checks(model: object, lives: dict, compose_command: list[str], root: Path,
+                     other_checks_pass: bool) -> dict[str, bool]:
+    """Prove the in-memory pin changes only image selection; never apply it."""
+    checks = {"pin_candidate_other_runtime_checks_match": other_checks_pass,
+              "pin_candidate_scope_matches": False,
+              **{f"{role}.pin_candidate_image_matches": False for role in TARGETS}}
+    services = model.get("services") if isinstance(model, dict) else None
+    if not other_checks_pass or not isinstance(services, dict):
+        return checks
+
+    overrides = {}
+    for role, (_, service_name) in TARGETS.items():
+        live = lives.get(role)
+        image_id = live.get("Image") if isinstance(live, dict) else None
+        if (not isinstance(services.get(service_name), dict) or not isinstance(image_id, str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None):
+            return checks
+        overrides[service_name] = {"image": image_id, "pull_policy": "never"}
+
+    candidate = inspect_json([*compose_command, "-f", "-", "config", "--format", "json"], root,
+                             input_text=json.dumps({"services": overrides}))
+    expected_services = {**services, **{name: {**services[name], **changes}
+                                       for name, changes in overrides.items()}}
+    if candidate != {**model, "services": expected_services}:
+        return checks
+
+    checks["pin_candidate_scope_matches"] = True
+    for role, (_, service_name) in TARGETS.items():
+        checks[f"{role}.pin_candidate_image_matches"] = image_matches(lives[role], overrides[service_name], root)
+    return checks
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only RadioFlix runtime parity diagnostic")
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--check-live-image-pins", action="store_true",
+                        help="check a transient local-image candidate without saving or applying it")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     compose_files = [root / name for name in COMPOSE_FILES]
@@ -241,8 +276,11 @@ def main(argv: list[str] | None = None) -> int:
         command.extend(("-f", str(path)))
     model = inspect_json([*command, "config", "--format", "json"], root)
     success = True
+    other_checks_pass = True
+    lives = {}
     for role, (name, service_name) in TARGETS.items():
         live = one(inspect_json(["docker", "container", "inspect", name], root))
+        lives[role] = live
         image_id = live.get("Image") if live else None
         image = (one(inspect_json(["docker", "image", "inspect", image_id], root))
                  if isinstance(image_id, str) and image_id else None)
@@ -252,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         for check, passed in sorted(checks.items()):
             print(f"{role}.{check}: {'PASS' if passed else 'NEEDS ACTION'}")
             success &= passed
+            if check != "image_tag_matches":
+                other_checks_pass &= passed
         actual_launch = launch_args(live)
         image_launch = launch_args(image, image_defaults=True)
         for index, component in enumerate(("command", "entrypoint")):
@@ -260,6 +300,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 status = "SAME" if actual_launch[index] == image_launch[index] else "DIFFERENT"
             print(f"{role}.{component}_vs_running_image: {status}")
+    if args.check_live_image_pins:
+        pinned = image_pin_checks(model, lives, command, root, other_checks_pass)
+        for check, passed in sorted(pinned.items()):
+            print(f"{check}: {'PASS' if passed else 'NEEDS ACTION'}")
+            success &= passed
     print("read_only: true")
     print("deployment_performed: false")
     print("deployment_authorized: false")

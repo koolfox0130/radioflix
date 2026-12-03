@@ -16,6 +16,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "runtime_parity.py"
 SPEC = importlib.util.spec_from_file_location("runtime_parity", SCRIPT)
 parity = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(parity)
+IMAGE_IDS = {"backend": "sha256:" + "a" * 64, "worker": "sha256:" + "b" * 64}
 
 
 def fixture():
@@ -48,6 +49,100 @@ def fixture():
 
 
 class RuntimeParityTests(unittest.TestCase):
+    def test_image_pin_candidate_uses_only_readonly_calls_and_keeps_baseline_exit_code(self):
+        live, image, _, model = fixture()
+        lives = {name: {**live, "Image": IMAGE_IDS[role]} for role, (name, _) in parity.TARGETS.items()}
+        calls = []
+
+        def fake(command, root, *, input_text=None):
+            calls.append(command)
+            if command[-3:] == ["config", "--format", "json"]:
+                if input_text is None:
+                    return model
+                self.assertEqual(command[-5:-3], ["-f", "-"])
+                overrides = json.loads(input_text)["services"]
+                self.assertEqual(overrides, {
+                    name: {"image": IMAGE_IDS[role], "pull_policy": "never"}
+                    for role, (_, name) in parity.TARGETS.items()
+                })
+                return {**model, "services": {name: {**service, **overrides[name]}
+                                             for name, service in model["services"].items()}}
+            if command[:3] == ["docker", "container", "inspect"]:
+                return [lives[command[-1]]]
+            if command[:3] == ["docker", "image", "inspect"]:
+                ref = command[-1]
+                return [{**image, "Id": ref}] if ref in IMAGE_IDS.values() else []
+            self.fail("unexpected subprocess")
+
+        with tempfile.TemporaryDirectory() as temp:
+            for name in parity.COMPOSE_FILES:
+                Path(temp, name).touch()
+            output = StringIO()
+            with mock.patch.object(parity, "inspect_json", side_effect=fake), redirect_stdout(output):
+                self.assertEqual(parity.main(["--root", temp, "--check-live-image-pins"]), 2)
+            self.assertEqual({path.name for path in Path(temp).iterdir()}, set(parity.COMPOSE_FILES))
+        report = output.getvalue()
+        self.assertIn("backend.image_tag_matches: NEEDS ACTION", report)
+        self.assertIn("backend.pin_candidate_image_matches: PASS", report)
+        self.assertIn("worker.pin_candidate_image_matches: PASS", report)
+        self.assertIn("pin_candidate_other_runtime_checks_match: PASS", report)
+        self.assertIn("pin_candidate_scope_matches: PASS", report)
+        self.assertIn("deployment_authorized: false", report)
+        for secret in (*IMAGE_IDS.values(), "do-not-echo", "/sensitive/"):
+            self.assertNotIn(secret, report)
+        self.assertEqual(sum(command[-3:] == ["config", "--format", "json"] for command in calls), 2)
+
+    def test_image_pin_candidate_fails_closed_on_bad_id_or_unrelated_parity_difference(self):
+        live, _, _, model = fixture()
+        with mock.patch.object(parity, "inspect_json") as docker:
+            for ready in (True, False):
+                with self.subTest(ready=ready):
+                    checks = parity.image_pin_checks(model, {"backend": live, "worker": live},
+                                                     ["docker", "compose"], Path("/nas"), ready)
+                    self.assertFalse(checks["pin_candidate_scope_matches"])
+                    self.assertFalse(checks["backend.pin_candidate_image_matches"])
+            docker.assert_not_called()
+
+    def test_image_pin_candidate_fails_closed_on_unexpected_compose_delta(self):
+        live, _, _, model = fixture()
+        lives = {role: {**live, "Image": ref} for role, ref in IMAGE_IDS.items()}
+        candidate = {**model, "services": {
+            service: {**model["services"][service], "image": IMAGE_IDS[role], "pull_policy": "never"}
+            for role, (_, service) in parity.TARGETS.items()
+        }}
+        candidate["services"]["backend"]["environment"] = {"RFRIENDS_ENABLE_WRITES": "1"}
+        with mock.patch.object(parity, "inspect_json", return_value=candidate) as docker:
+            checks = parity.image_pin_checks(model, lives, ["docker", "compose"], Path("/nas"), True)
+        self.assertFalse(checks["pin_candidate_scope_matches"])
+        self.assertFalse(checks["worker.pin_candidate_image_matches"])
+        docker.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("docker"), "Docker Compose CLI unavailable locally")
+    def test_image_pin_candidate_renders_real_compose_without_changing_other_settings(self):
+        lives = {role: {"Image": ref} for role, ref in IMAGE_IDS.items()}
+        with tempfile.TemporaryDirectory(prefix="radioflix-pin-fixture-") as temp:
+            root = Path(temp)
+            (root / "compose.json").write_text(json.dumps({"services": {
+                "backend": {"image": "example/backend:test", "build": ".", "ports": ["8001:8000"],
+                            "environment": {"RFRIENDS_ENABLE_WRITES": "0"}, "volumes": ["./recordings:/recordings:ro"]},
+                "timefree-worker": {"image": "example/worker:test", "network_mode": "none"},
+                "frontend": {"image": "example/frontend:test"},
+            }}), encoding="utf-8")
+            compose = ["docker", "compose", "-p", "radioflix-pin-fixture", "-f", "compose.json"]
+            original = parity.inspect_json
+            model = original([*compose, "config", "--format", "json"], root)
+            self.assertIsInstance(model, dict)
+
+            def unprivileged(command, root, *, input_text=None):
+                if command[:3] == ["docker", "image", "inspect"]:
+                    return [{"Id": command[-1]}] if command[-1] in IMAGE_IDS.values() else []
+                self.assertEqual(command, [*compose, "-f", "-", "config", "--format", "json"])
+                return original(command, root, input_text=input_text)
+
+            with mock.patch.object(parity, "inspect_json", side_effect=unprivileged):
+                checks = parity.image_pin_checks(model, lives, compose, root, True)
+        self.assertEqual(set(checks.values()), {True})
+
     @unittest.skipUnless(shutil.which("docker"), "Docker Compose CLI unavailable locally")
     def test_compose_config_preserves_empty_and_null_launch_overrides(self):
         # Render synthetic inputs only: no daemon inspection, pull, or start.
