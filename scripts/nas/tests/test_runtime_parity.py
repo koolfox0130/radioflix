@@ -90,6 +90,30 @@ class RuntimeParityTests(unittest.TestCase):
         service.update(command=None, entrypoint=None)
         self.assertEqual(parity.launch_matches(live, image, service), (True, True))
 
+    def test_image_inspect_may_omit_empty_entrypoint(self):
+        live, image, service, _ = fixture()
+        image["Config"].pop("Entrypoint")
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+        live["Config"]["Cmd"].append("extra")
+        self.assertEqual(parity.launch_matches(live, image, service), (False, True))
+
+    def test_image_inspect_may_omit_empty_command_or_both_defaults(self):
+        live, image, service, _ = fixture()
+        live["Config"].update(Cmd=None, Entrypoint=["wrapper"])
+        image["Config"].update(Entrypoint=["wrapper"])
+        image["Config"].pop("Cmd")
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+        image["Config"].pop("Entrypoint")
+        self.assertEqual(parity.launch_matches(live, image, service), (False, False))
+        service["entrypoint"] = ["wrapper"]
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+
+    def test_missing_image_config_or_malformed_fields_are_not_empty_defaults(self):
+        live, image, service, _ = fixture()
+        self.assertEqual(parity.launch_matches(live, {}, service), (False, False))
+        image["Config"]["Entrypoint"] = "not-an-argv"
+        self.assertEqual(parity.launch_matches(live, image, service), (False, False))
+
     def test_overridden_entrypoint_does_not_inherit_image_command(self):
         live, image, service, _ = fixture()
         service["entrypoint"] = ["wrapper"]
@@ -184,6 +208,7 @@ class RuntimeParityTests(unittest.TestCase):
 
     def test_main_only_runs_inspect_and_compose_config_no_mutations_or_secret_output(self):
         live, image, service, model = fixture()
+        image["Config"].pop("Entrypoint")  # Docker Engine API v1.52+ image inspect
         service["command"] = live["Config"]["Cmd"] = ["run", "sensitive-argument"]
         commands = []
 

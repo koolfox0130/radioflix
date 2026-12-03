@@ -176,11 +176,15 @@ def argv(value: object) -> tuple[str, ...] | None:
     return None
 
 
-def launch_args(inspected: dict | None) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+def launch_args(inspected: dict | None, *, image_defaults: bool = False) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
     config = (inspected or {}).get("Config")
-    if not isinstance(config, dict) or not {"Cmd", "Entrypoint"} <= config.keys():
+    if not isinstance(config, dict):
         return None
-    command, entrypoint = argv(config["Cmd"]), argv(config["Entrypoint"])
+    # Engine API v1.52+ omits unset defaults from *image* Config. The live
+    # container still must supply both fields so an incomplete inspect fails closed.
+    if not image_defaults and not {"Cmd", "Entrypoint"} <= config.keys():
+        return None
+    command, entrypoint = argv(config.get("Cmd")), argv(config.get("Entrypoint"))
     if command is None or entrypoint is None:
         return None
     return command, entrypoint
@@ -188,7 +192,7 @@ def launch_args(inspected: dict | None) -> tuple[tuple[str, ...], tuple[str, ...
 
 def launch_matches(live: dict, image: dict | None, service: dict) -> tuple[bool, bool]:
     """Compare persistent Compose with runtime, assuming the live image is pinned."""
-    actual, defaults = launch_args(live), launch_args(image)
+    actual, defaults = launch_args(live), launch_args(image, image_defaults=True)
     if actual is None or defaults is None:
         return False, False
     command, entrypoint = service.get("command"), service.get("entrypoint")
@@ -248,7 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         for check, passed in sorted(checks.items()):
             print(f"{role}.{check}: {'PASS' if passed else 'NEEDS ACTION'}")
             success &= passed
-        actual_launch, image_launch = launch_args(live), launch_args(image)
+        actual_launch = launch_args(live)
+        image_launch = launch_args(image, image_defaults=True)
         for index, component in enumerate(("command", "entrypoint")):
             if actual_launch is None or image_launch is None:
                 status = "UNKNOWN"
