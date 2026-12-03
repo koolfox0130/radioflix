@@ -30,6 +30,7 @@
 - `command_matches` と `entrypoint_matches` は、**現在稼働中のイメージに固定したと仮定**した場合に、永続Composeが現行の起動設定を再現するかを別々に示す。`image_tag_matches` が `NEEDS ACTION` なら、この仮定は現時点の永続Composeでは満たされていない。
 - `command_vs_running_image` と `entrypoint_vs_running_image` は、現在のコンテナとそのイメージの既定値を `SAME` / `DIFFERENT` / `UNKNOWN` で比較する。意図した上書きも `DIFFERENT` になるため、この情報行だけでは終了コードを変えない。引数や値は表示しない。
 - [Docker Composeの仕様](https://docs.docker.com/reference/compose-file/container-spec/#entrypoint)に従い、`null` と明示的な空配列は区別する。起動情報が欠けている場合は一致扱いにしない。不一致や `UNKNOWN` が残る場合、実機の起動引数を推測してComposeを復元しない。
+- [Docker Engine API v1.52](https://github.com/moby/moby/blob/master/api/docs/CHANGELOG.md#v152-api-changes)では、未設定の `Cmd` / `Entrypoint` はイメージ側の `Config` から省略される。診断は有効なイメージ `Config` 内の省略だけを空の既定値として扱い、稼働コンテナ側の項目欠落や不正な型は引き続き `UNKNOWN` とする。イメージの参照先が一致するかどうかは別項目で判定する。
 
 このスクリプトは既存のNASチェックアウトに置かず、改ざん検証済みの固定GitHubコミットから一時ファイルへ取得した場合でも、次のように呼び出せる。
 
@@ -39,9 +40,9 @@
   audit_file=$(mktemp /tmp/radioflix-parity.XXXXXX.py)
   trap 'rm -f "$audit_file"' EXIT
   curl -fsSL --max-time 30 \
-    'https://raw.githubusercontent.com/koolfox0130/radioflix/5e249a729d7427968077e8c146916860def9344d/scripts/nas/runtime_parity.py' \
+    'https://raw.githubusercontent.com/koolfox0130/radioflix/fcbf66e1fa7de6064657ddd7f135b7c694073de8/scripts/nas/runtime_parity.py' \
     -o "$audit_file"
-  printf '%s  %s\n' '4c214d418374a933197503c19e1d36b3a97e840ab21653874e8389ec9fca6e09' "$audit_file" | sha256sum -c
+  printf '%s  %s\n' '6b2ba37b3975e73f50ad104da0160f3333c93c8b54c119aa71c340570e5ac083' "$audit_file" | sha256sum -c
   python3 -I "$audit_file" --root /home/kool-fox/Share/Radio/radioflix
 )
 ```
