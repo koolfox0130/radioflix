@@ -34,10 +34,21 @@
 このスクリプトは既存のNASチェックアウトに置かず、改ざん検証済みの固定GitHubコミットから一時ファイルへ取得した場合でも、次のように呼び出せる。
 
 ```bash
-python3 -I /path/to/verified/runtime_parity.py --root /home/kool-fox/Share/Radio/radioflix
+(
+  set -euo pipefail
+  audit_file=$(mktemp /tmp/radioflix-parity.XXXXXX.py)
+  trap 'rm -f "$audit_file"' EXIT
+  curl -fsSL --max-time 30 \
+    'https://raw.githubusercontent.com/koolfox0130/radioflix/5e249a729d7427968077e8c146916860def9344d/scripts/nas/runtime_parity.py' \
+    -o "$audit_file"
+  printf '%s  %s\n' '4c214d418374a933197503c19e1d36b3a97e840ab21653874e8389ec9fca6e09' "$audit_file" | sha256sum -c
+  python3 -I "$audit_file" --root /home/kool-fox/Share/Radio/radioflix
+)
 ```
 
 診断コードの実行にはDocker inspectとCompose configの参照権限が必要。出力するチェック名と結果だけを共有し、`docker inspect` や `docker compose config` の生出力・環境値は共有しない。失敗時にコンテナを再作成したり、消失した一時ファイルを推測で補ったりしない。
+
+この手順は、NAS上で一時ファイルへ診断コードを取得する以外にファイルを書き換えない。`NEEDS ACTION` が出た場合の終了コード `2` は、構成差分などで検査が通らなかったことを表し、再作成や予約設定の変更は行われない。起動設定が `DIFFERENT` / `UNKNOWN` のときは、保存済みの一時設定や安全に限定した追加情報を確認するまで、実際の起動引数を推測しない。
 
 NASにこのPRのファイルが**安全な方法で反映されてから**、RadioFlixのリポジトリで次を実行する。
 

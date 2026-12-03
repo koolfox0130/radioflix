@@ -3,7 +3,10 @@
 from contextlib import redirect_stdout
 import importlib.util
 from io import StringIO
+import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -45,6 +48,34 @@ def fixture():
 
 
 class RuntimeParityTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("docker"), "Docker Compose CLI unavailable locally")
+    def test_compose_config_preserves_empty_and_null_launch_overrides(self):
+        # Render synthetic inputs only: no daemon inspection, pull, or start.
+        with tempfile.TemporaryDirectory(prefix="radioflix-launch-fixture-") as temp:
+            config = Path(temp) / "compose.json"
+            cases = {
+                "inherit": (dict(command=None, entrypoint=None), ["run"], ["image-wrapper"], (True, True)),
+                "empty_entrypoint": (dict(command=["run"], entrypoint=[]), ["run"], None, (True, True)),
+                "empty_command": (dict(command=[], entrypoint=None), None, ["image-wrapper"], (True, True)),
+                "clear_both": (dict(command=[], entrypoint=[]), None, None, (False, False)),
+                "replace_entrypoint": (dict(entrypoint=["wrapper"]), None, ["wrapper"], (True, True)),
+            }
+            config.write_text(json.dumps({"services": {
+                name.replace("_", "-"): {"image": "example/fixture:test", **overrides}
+                for name, (overrides, _, _, _) in cases.items()
+            }}), encoding="utf-8")
+            rendered = subprocess.run(
+                ["docker", "compose", "-p", "radioflix-launch-fixture", "-f", str(config), "config", "--format", "json"],
+                cwd=temp, capture_output=True, text=True, timeout=20, check=False,
+            )
+            self.assertEqual(rendered.returncode, 0, rendered.stderr)
+            services = json.loads(rendered.stdout)["services"]
+        image = {"Config": {"Cmd": ["run"], "Entrypoint": ["image-wrapper"]}}
+        for name, (_, command, entrypoint, expected) in cases.items():
+            with self.subTest(name=name):
+                live = {"Config": {"Cmd": command, "Entrypoint": entrypoint}}
+                self.assertEqual(parity.launch_matches(live, image, services[name.replace("_", "-")]), expected)
+
     def test_launch_distinguishes_command_and_entrypoint_mismatches(self):
         live, image, service, _ = fixture()
         live["Config"]["Cmd"] = ["run", "--different"]
