@@ -16,10 +16,10 @@ SPEC.loader.exec_module(parity)
 
 
 def fixture():
-    image = {"Config": {"Env": ["PATH=/bin", "BASE=one"], "User": "", "Cmd": ["run"]}}
+    image = {"Config": {"Env": ["PATH=/bin", "BASE=one"], "User": "", "Cmd": ["run"], "Entrypoint": None}}
     live = {
         "Image": "sha256:live", "State": {"Running": True},
-        "Config": {"User": "", "Env": ["PATH=/bin", "BASE=one", "RFRIENDS_ENABLE_WRITES=0", "TOKEN=do-not-echo"], "Cmd": ["run"]},
+        "Config": {"User": "", "Env": ["PATH=/bin", "BASE=one", "RFRIENDS_ENABLE_WRITES=0", "TOKEN=do-not-echo"], "Cmd": ["run"], "Entrypoint": []},
         "HostConfig": {"ReadonlyRootfs": False, "Privileged": False,
                        "RestartPolicy": {"Name": "unless-stopped"}, "NetworkMode": "radioflix_default"},
         "NetworkSettings": {"Networks": {"radioflix_default": {}, "local-ai-lab": {}}},
@@ -45,6 +45,57 @@ def fixture():
 
 
 class RuntimeParityTests(unittest.TestCase):
+    def test_launch_distinguishes_command_and_entrypoint_mismatches(self):
+        live, image, service, _ = fixture()
+        live["Config"]["Cmd"] = ["run", "--different"]
+        self.assertEqual(parity.launch_matches(live, image, service), (False, True))
+        service["command"] = ["run", "--different"]
+        live["Config"]["Entrypoint"] = ["wrapper"]
+        self.assertEqual(parity.launch_matches(live, image, service), (True, False))
+
+    def test_null_overrides_inherit_the_image_defaults(self):
+        live, image, service, _ = fixture()
+        live["Config"]["Entrypoint"] = image["Config"]["Entrypoint"] = ["wrapper"]
+        service.update(command=None, entrypoint=None)
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+
+    def test_overridden_entrypoint_does_not_inherit_image_command(self):
+        live, image, service, _ = fixture()
+        service["entrypoint"] = ["wrapper"]
+        live["Config"].update(Cmd=None, Entrypoint=["wrapper"])
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+        service["command"] = ["explicit"]
+        self.assertEqual(parity.launch_matches(live, image, service), (False, True))
+        live["Config"]["Cmd"] = ["explicit"]
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+
+    def test_explicit_empty_values_are_not_implicit_inheritance(self):
+        live, image, service, _ = fixture()
+        image["Config"]["Entrypoint"] = ["image-wrapper"]
+        service.update(command=["run"], entrypoint=[])
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+        service["command"] = []
+        self.assertEqual(parity.launch_matches(live, image, service), (False, False))
+        service["entrypoint"] = None
+        live["Config"].update(Cmd=None, Entrypoint=["image-wrapper"])
+        self.assertEqual(parity.launch_matches(live, image, service), (True, True))
+
+    def test_missing_malformed_launch_config_fails_closed(self):
+        live, image, service, _ = fixture()
+        self.assertEqual(parity.launch_matches(live, None, service), (False, False))
+        service["command"] = [3]
+        self.assertEqual(parity.launch_matches(live, image, service), (False, False))
+        service.pop("command")
+        live["Config"].pop("Entrypoint")
+        self.assertEqual(parity.launch_matches(live, image, service), (False, False))
+
+    def test_missing_live_image_id_never_matches(self):
+        live, _, service, _ = fixture()
+        live.pop("Image")
+        with mock.patch.object(parity, "inspect_json") as docker:
+            self.assertFalse(parity.image_matches(live, service, Path("/nas")))
+            docker.assert_not_called()
+
     def test_identical_inputs_pass_bounded_checks(self):
         live, image, service, model = fixture()
         with mock.patch.object(parity, "inspect_json", return_value=[{"Id": "sha256:live"}]):
@@ -102,6 +153,7 @@ class RuntimeParityTests(unittest.TestCase):
 
     def test_main_only_runs_inspect_and_compose_config_no_mutations_or_secret_output(self):
         live, image, service, model = fixture()
+        service["command"] = live["Config"]["Cmd"] = ["run", "sensitive-argument"]
         commands = []
 
         def fake(command, root):
@@ -127,9 +179,26 @@ class RuntimeParityTests(unittest.TestCase):
         self.assertIn("deployment_authorized: false", output.getvalue())
         self.assertNotIn("TOKEN", output.getvalue())
         self.assertNotIn("/sensitive/", output.getvalue())
+        self.assertNotIn("sensitive-argument", output.getvalue())
+        self.assertIn("backend.command_matches: PASS", output.getvalue())
+        self.assertIn("backend.command_vs_running_image: DIFFERENT", output.getvalue())
+        self.assertIn("backend.entrypoint_vs_running_image: SAME", output.getvalue())
         self.assertEqual(sum(command[:3] == ["docker", "container", "inspect"] for command in commands), 2)
         self.assertTrue(all(command[:2] in (["docker", "container"], ["docker", "image"], ["docker", "compose"])
                             for command in commands))
+
+    def test_main_marks_launch_unknown_if_running_image_cannot_be_inspected(self):
+        live, _, _, model = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in parity.COMPOSE_FILES:
+                Path(tmp, name).touch()
+            output = StringIO()
+            # Compose, then container, running image and candidate image for each role.
+            with mock.patch.object(parity, "inspect_json", side_effect=[model, [live], None, None, [live], None, None]):
+                with redirect_stdout(output):
+                    self.assertEqual(parity.main(["--root", tmp]), 2)
+        self.assertIn("backend.command_matches: NEEDS ACTION", output.getvalue())
+        self.assertIn("worker.entrypoint_vs_running_image: UNKNOWN", output.getvalue())
 
     def test_missing_compose_inputs_do_not_probe_docker(self):
         with tempfile.TemporaryDirectory() as tmp:

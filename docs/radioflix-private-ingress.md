@@ -27,6 +27,10 @@
 
 `scripts/nas/runtime_parity.py` は**消失した一時Composeの影響を絞り込む**ため、現在稼働するbackend/workerと、NASに存在する3つの永続Composeファイルだけを比較する単体の読み取り専用診断。イメージ参照先、環境値の一致（イメージ既定値を考慮）、マウント元と読み書きモード、コマンド、主要セキュリティ設定、ネットワークを項目別にPASS/NEEDS ACTIONで示す。秘密値・実際のイメージID・マウント元は出力しない。比較結果は再作成許可を意味せず、CPU/メモリ制限、Linux権限、`tmpfs`、永続化済みの全設定・リリースとバックアップの照合を代替しない。デプロイ前には不足項目を別途検査する。
 
+- `command_matches` と `entrypoint_matches` は、**現在稼働中のイメージに固定したと仮定**した場合に、永続Composeが現行の起動設定を再現するかを別々に示す。`image_tag_matches` が `NEEDS ACTION` なら、この仮定は現時点の永続Composeでは満たされていない。
+- `command_vs_running_image` と `entrypoint_vs_running_image` は、現在のコンテナとそのイメージの既定値を `SAME` / `DIFFERENT` / `UNKNOWN` で比較する。意図した上書きも `DIFFERENT` になるため、この情報行だけでは終了コードを変えない。引数や値は表示しない。
+- [Docker Composeの仕様](https://docs.docker.com/reference/compose-file/container-spec/#entrypoint)に従い、`null` と明示的な空配列は区別する。起動情報が欠けている場合は一致扱いにしない。不一致や `UNKNOWN` が残る場合、実機の起動引数を推測してComposeを復元しない。
+
 このスクリプトは既存のNASチェックアウトに置かず、改ざん検証済みの固定GitHubコミットから一時ファイルへ取得した場合でも、次のように呼び出せる。
 
 ```bash

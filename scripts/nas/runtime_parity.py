@@ -160,10 +160,43 @@ def network_matches(live: dict, service: dict, model: dict) -> bool:
 
 def image_matches(live: dict, service: dict, root: Path) -> bool:
     image = service.get("image")
-    if not isinstance(image, str) or not image:
+    live_id = live.get("Image")
+    if not isinstance(image, str) or not image or not isinstance(live_id, str) or not live_id:
         return False
     inspected = one(inspect_json(["docker", "image", "inspect", image], root))
-    return bool(inspected and inspected.get("Id") == live.get("Image"))
+    return bool(inspected and inspected.get("Id") == live_id)
+
+
+def argv(value: object) -> tuple[str, ...] | None:
+    """Normalize an explicitly empty Docker argv; reject unknown shapes."""
+    if value is None:
+        return ()
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(value)
+    return None
+
+
+def launch_args(inspected: dict | None) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    config = (inspected or {}).get("Config")
+    if not isinstance(config, dict) or not {"Cmd", "Entrypoint"} <= config.keys():
+        return None
+    command, entrypoint = argv(config["Cmd"]), argv(config["Entrypoint"])
+    if command is None or entrypoint is None:
+        return None
+    return command, entrypoint
+
+
+def launch_matches(live: dict, image: dict | None, service: dict) -> tuple[bool, bool]:
+    """Compare persistent Compose with runtime, assuming the live image is pinned."""
+    actual, defaults = launch_args(live), launch_args(image)
+    if actual is None or defaults is None:
+        return False, False
+    command, entrypoint = service.get("command"), service.get("entrypoint")
+    expected_command = (defaults[0] if entrypoint is None else ()) if command is None else argv(command)
+    expected_entrypoint = defaults[1] if entrypoint is None else argv(entrypoint)
+    if expected_command is None or expected_entrypoint is None or not (expected_command or expected_entrypoint):
+        return False, False
+    return actual[0] == expected_command, actual[1] == expected_entrypoint
 
 
 def evaluate(live: dict | None, image: dict | None, service: dict | None,
@@ -172,11 +205,11 @@ def evaluate(live: dict | None, image: dict | None, service: dict | None,
         return {key: False for key in (
             "running", "image_tag_matches", "declared_environment_matches",
             "no_extra_environment", "mount_sources_and_modes_match",
-            "security_settings_match", "network_matches", "command_matches")}
+            "security_settings_match", "network_matches", "command_matches", "entrypoint_matches")}
     declared_env, exact_env = env_matches(live, image, service)
     candidate_mounts = mount_signature_compose(service, model.get("volumes"))
     actual_mounts = mount_signature_runtime(live.get("Mounts"))
-    configured_command = service.get("command", ((image or {}).get("Config") or {}).get("Cmd"))
+    command_matches, entrypoint_matches = launch_matches(live, image, service)
     return {
         "running": (live.get("State") or {}).get("Running") is True,
         "image_tag_matches": image_matches(live, service, root),
@@ -185,7 +218,8 @@ def evaluate(live: dict | None, image: dict | None, service: dict | None,
         "mount_sources_and_modes_match": actual_mounts is not None and candidate_mounts is not None and actual_mounts == candidate_mounts,
         "security_settings_match": safety_matches(live, service, image),
         "network_matches": network_matches(live, service, model),
-        "command_matches": (live.get("Config") or {}).get("Cmd") == configured_command,
+        "command_matches": command_matches,
+        "entrypoint_matches": entrypoint_matches,
     }
 
 
@@ -205,13 +239,22 @@ def main(argv: list[str] | None = None) -> int:
     success = True
     for role, (name, service_name) in TARGETS.items():
         live = one(inspect_json(["docker", "container", "inspect", name], root))
-        image = one(inspect_json(["docker", "image", "inspect", live["Image"]], root)) if live else None
+        image_id = live.get("Image") if live else None
+        image = (one(inspect_json(["docker", "image", "inspect", image_id], root))
+                 if isinstance(image_id, str) and image_id else None)
         services = model.get("services") if isinstance(model, dict) else None
         service = services.get(service_name) if isinstance(services, dict) else None
         checks = evaluate(live, image, service, model if isinstance(model, dict) else None, root)
         for check, passed in sorted(checks.items()):
             print(f"{role}.{check}: {'PASS' if passed else 'NEEDS ACTION'}")
             success &= passed
+        actual_launch, image_launch = launch_args(live), launch_args(image)
+        for index, component in enumerate(("command", "entrypoint")):
+            if actual_launch is None or image_launch is None:
+                status = "UNKNOWN"
+            else:
+                status = "SAME" if actual_launch[index] == image_launch[index] else "DIFFERENT"
+            print(f"{role}.{component}_vs_running_image: {status}")
     print("read_only: true")
     print("deployment_performed: false")
     print("deployment_authorized: false")
