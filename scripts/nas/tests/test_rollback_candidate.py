@@ -12,6 +12,9 @@ from unittest import mock
 from test_runtime_parity import fixture, parity
 
 
+SCRIPT_ROOT = Path(__file__).resolve().parents[3]
+
+
 def models():
     _, _, _, model = fixture()
     model["services"] = {}
@@ -107,6 +110,24 @@ class RollbackTests(unittest.TestCase):
             self.assertIsNone(parity.rollback_model(model, lives, ["docker", "compose"], Path("/nas")))
             docker.assert_not_called()
 
+    def test_only_empty_generated_ipam_is_allowed(self):
+        model, lives, _, _, _ = models()
+
+        def render(command, root, *, input_text=None):
+            overlay = json.loads(input_text)
+            rendered = deepcopy(model)
+            rendered["networks"].update(overlay["networks"])
+            rendered["networks"]["radioflix-tunnel"]["ipam"] = ipam
+            for name, update in overlay["services"].items():
+                rendered["services"][name].update(update)
+            return rendered
+
+        with mock.patch.object(parity, "inspect_json", side_effect=render):
+            ipam = {}
+            self.assertIsNotNone(parity.rollback_model(model, lives, ["docker", "compose"], Path("/nas")))
+            ipam = {"config": [{"subnet": "192.0.2.0/24"}]}
+            self.assertIsNone(parity.rollback_model(model, lives, ["docker", "compose"], Path("/nas")))
+
     def test_port_binding_and_tunnel_checks_reject_drift(self):
         model, lives, _, _, tunnel = models()
         frontend = lives["frontend"]
@@ -122,17 +143,13 @@ class RollbackTests(unittest.TestCase):
         if shutil.which("docker") is None:
             self.skipTest("Docker CLI unavailable")
         _, lives, *_ = models()
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
-            base = root / "compose.json"
-            base.write_text(json.dumps({"services": {
-                "frontend": {"build": ".", "ports": ["3001:3000"]},
-                "backend": {"image": "example-backend"},
-                "timefree-worker": {"image": "example-worker"},
-            }}))
-            command = ["docker", "compose", "-p", "radioflix-rollback-check", "-f", str(base)]
-            baseline = parity.inspect_json([*command, "config", "--format", "json"], root)
-            candidate = parity.rollback_model(baseline, lives, command, root)
+        root = SCRIPT_ROOT
+        command = ["docker", "compose", "-p", "radioflix-rollback-check"]
+        for name in parity.COMPOSE_FILES:
+            command.extend(("-f", str(root / name)))
+        baseline = parity.inspect_json([*command, "config", "--format", "json"], root)
+        self.assertIsNotNone(baseline)
+        candidate = parity.rollback_model(baseline, lives, command, root)
         self.assertIsNotNone(candidate)
         front = candidate["services"]["frontend"]
         self.assertEqual(set(front["networks"]), {"default", "radioflix-tunnel"})

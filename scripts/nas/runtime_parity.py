@@ -282,7 +282,9 @@ def rollback_model(model: object, lives: dict, command: list[str], root: Path) -
             {"default": None}, {"default": {}}):
         return None
     tunnel = {"external": True, "name": TUNNEL}
-    if TUNNEL in networks and networks[TUNNEL] != tunnel:
+    # Compose may materialize an empty IPAM object for an external network.
+    tunnel_with_empty_ipam = {**tunnel, "ipam": {}}
+    if TUNNEL in networks and networks[TUNNEL] not in (tunnel, tunnel_with_empty_ipam):
         return None
 
     updates = {}
@@ -299,7 +301,8 @@ def rollback_model(model: object, lives: dict, command: list[str], root: Path) -
     expected_services = {**services, **{name: {**services[name], **update}
                                        for name, update in updates.items()}}
     expected = {**model, "services": expected_services, "networks": {**networks, TUNNEL: tunnel}}
-    return rendered if rendered == expected else None
+    expected_with_empty_ipam = {**expected, "networks": {**expected["networks"], TUNNEL: tunnel_with_empty_ipam}}
+    return rendered if rendered in (expected, expected_with_empty_ipam) else None
 
 
 def port_bindings_match(live: dict, service: dict) -> bool:
