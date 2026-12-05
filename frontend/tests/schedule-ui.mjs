@@ -237,7 +237,11 @@ try {
     await navigationPage.goBack();await navigationPage.waitForURL(url=>url.pathname==="/schedule"&&url.searchParams.get("date")===offset(1));
     await navigationPage.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();
     assert.equal(new URL(navigationPage.url()).searchParams.get("station"),"TBS");
-    await navigationPage.locator("summary").waitFor();assert(await navigationPage.locator("summary").count());checks+=3;
+    // Assert visible station-specific schedule content in one retrying operation.
+    // A second immediate DOM query can race with a route refresh after goBack().
+    await navigationPage.locator("summary").filter({ hasText: "TBSラジオ" })
+      .getByText("テスト出演者", { exact: true }).waitFor({ state: "visible" });
+    checks+=3;
     await navigationPage.close();
     assert.deepEqual(errors,[]);await page.screenshot({path:path.join(tmpdir(),`radioflix-schedule-${width}.png`),fullPage:true});
     console.log(`PASS schedule width=${width} (${checks - checksBeforeViewport} checks)`);await context.close();
