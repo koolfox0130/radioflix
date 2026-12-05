@@ -211,15 +211,34 @@ try {
     navigationPage.on("framenavigated", frame => { if (frame === navigationPage.mainFrame()) navigationDiagnostics.urls.push(frame.url()); });
     navigationPage.on("request", request => { if (request.isNavigationRequest()) documentRequests++; });
     await navigationPage.goto(base, { waitUntil: "domcontentloaded" });await navigationPage.getByText("テスト出演者",{exact:true}).waitFor();
-    await navigationPage.getByRole("button",{name:"TBSラジオ",exact:true}).click();await navigationPage.waitForURL(url=>url.searchParams.get("station")==="TBS");
-    await navigationPage.getByRole("button",{name:labels[7 + 1],exact:true}).click();await navigationPage.waitForURL(url=>url.searchParams.get("date")===offset(1));
-    await navigationPage.getByRole("navigation",{name:"メインナビゲーション"}).getByRole("link",{name:"予約一覧"}).click();
     try {
+      await navigationPage.getByRole("button",{name:"TBSラジオ",exact:true}).click();await navigationPage.waitForURL(url=>url.searchParams.get("station")==="TBS");
+      await navigationPage.getByRole("button",{name:labels[7 + 1],exact:true}).click();await navigationPage.waitForURL(url=>url.searchParams.get("date")===offset(1));
+      // Start route-switch assertions only after the selected date/station data renders.
+      await navigationPage.getByRole("heading",{name:offset(1)+" の番組",exact:true}).waitFor();
+      await navigationPage.locator("summary").filter({hasText:"TBSラジオ"})
+        .getByText("テスト出演者",{exact:true}).waitFor({state:"visible"});
+      await navigationPage.getByRole("navigation",{name:"メインナビゲーション"}).getByRole("link",{name:"予約一覧"}).click();
       // Next dev compiles the intercepted route only when it is first visited.
       // Keep the client-side URL assertion, but allow cold route compilation on
       // slower CI/NAS workspaces to finish before treating it as a navigation failure.
       await navigationPage.waitForURL(url=>url.pathname==="/reservations", { timeout: 120000 });
       await navigationPage.getByRole("heading",{name:"統合確認用予約一覧"}).waitFor();
+      assert.equal(documentRequests, 1, "Navigation soft route must not request a new document");
+      await navigationPage.getByRole("navigation",{name:"メインナビゲーション"}).getByRole("link",{name:"番組表"}).click();
+      await navigationPage.waitForURL(url=>url.pathname==="/schedule"&&url.searchParams.get("date")===offset(1)&&url.searchParams.get("station")==="TBS");
+      assert.equal(await navigationPage.getByRole("button",{name:"TBSラジオ",exact:true}).getAttribute("aria-pressed"),"true");
+      assert.equal(documentRequests, 1, "returning from reservations must stay client-side");
+      checks++;
+      await navigationPage.goBack();await navigationPage.waitForURL(url=>url.pathname==="/reservations");
+      await navigationPage.goBack();await navigationPage.waitForURL(url=>url.pathname==="/schedule"&&url.searchParams.get("date")===offset(1));
+      await navigationPage.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();
+      assert.equal(new URL(navigationPage.url()).searchParams.get("station"),"TBS");
+      // Assert visible station-specific schedule content in one retrying operation.
+      // A second immediate DOM query can race with a route refresh after goBack().
+      await navigationPage.locator("summary").filter({ hasText: "TBSラジオ" })
+        .getByText("テスト出演者", { exact: true }).waitFor({ state: "visible" });
+      checks+=3;
     } catch (error) {
       const evidence = { url: navigationPage.url(), body: await navigationPage.locator("body").innerText().catch(() => "unavailable"),
         links: await navigationPage.getByRole("navigation",{name:"メインナビゲーション"}).locator("a").evaluateAll(items => items.map(item => ({ href: item.getAttribute("href"), text: item.innerText }))).catch(() => []),
@@ -227,17 +246,6 @@ try {
       console.error("Schedule navigation diagnostic:", JSON.stringify(evidence));
       throw error;
     }
-    assert.equal(documentRequests, 1, "Navigation soft route must not request a new document");
-    await navigationPage.getByRole("navigation",{name:"メインナビゲーション"}).getByRole("link",{name:"番組表"}).click();
-    await navigationPage.waitForURL(url=>url.pathname==="/schedule"&&url.searchParams.get("date")===offset(1)&&url.searchParams.get("station")==="TBS");
-    assert.equal(await navigationPage.getByRole("button",{name:"TBSラジオ",exact:true}).getAttribute("aria-pressed"),"true");
-    assert.equal(documentRequests, 1, "returning from reservations must stay client-side");
-    checks++;
-    await navigationPage.goBack();await navigationPage.waitForURL(url=>url.pathname==="/reservations");
-    await navigationPage.goBack();await navigationPage.waitForURL(url=>url.pathname==="/schedule"&&url.searchParams.get("date")===offset(1));
-    await navigationPage.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();
-    assert.equal(new URL(navigationPage.url()).searchParams.get("station"),"TBS");
-    await navigationPage.locator("summary").waitFor();assert(await navigationPage.locator("summary").count());checks+=3;
     await navigationPage.close();
     assert.deepEqual(errors,[]);await page.screenshot({path:path.join(tmpdir(),`radioflix-schedule-${width}.png`),fullPage:true});
     console.log(`PASS schedule width=${width} (${checks - checksBeforeViewport} checks)`);await context.close();

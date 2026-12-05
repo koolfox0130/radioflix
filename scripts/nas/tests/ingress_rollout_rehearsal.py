@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import closing, ExitStack
 from copy import deepcopy
 import http.client
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,10 @@ from uuid import uuid4
 
 
 OVERLAY = Path(__file__).resolve().parents[3] / "docker-compose.private-ingress.yml"
+WITNESS_PATH = Path(__file__).resolve().parents[1] / "protected_services_witness.py"
+WITNESS_SPEC = spec_from_file_location("protected_services_witness", WITNESS_PATH)
+witness = module_from_spec(WITNESS_SPEC)
+WITNESS_SPEC.loader.exec_module(witness)
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 FIXTURE_IMAGE = "busybox:1.37.0"
 HEALTHY = "radioflix-synthetic-recording"
@@ -67,7 +72,7 @@ class RolloutRehearsal(unittest.TestCase):
 
         project = "radioflix-rehearsal-" + uuid4().hex
         tunnel = project + "-tunnel"
-        items = ("frontend", "backend", "worker", "gateway", "tunnel-probe")
+        items = ("frontend", "backend", "worker", "gateway", "tunnel-probe", "rfriends")
         docker("pull", FIXTURE_IMAGE)
         image_id = docker("image", "inspect", "--format", "{{.Id}}", FIXTURE_IMAGE).stdout.strip()
         self.assertRegex(image_id, r"^sha256:[a-f0-9]{64}$")
@@ -152,6 +157,13 @@ class RolloutRehearsal(unittest.TestCase):
                     result[name] = container
                 return result
 
+            def fingerprint(records):
+                names = tuple(records[k]["Name"].lstrip("/") for k in ("worker", "gateway", "rfriends", "tunnel-probe"))
+                raw = docker("container", "inspect", "--format", witness.FORMAT, *names).stdout
+                digest, history = witness.evaluate(raw, names)
+                self.assertFalse(history)  # no production worker path or label in this fixture
+                return digest
+
             def compare(before, changed):
                 after = state()
                 for name in items:
@@ -160,6 +172,7 @@ class RolloutRehearsal(unittest.TestCase):
                         self.assertNotEqual(stamp(after[name])[0], stamp(before[name])[0])
                     else:
                         self.assertEqual(stamp(after[name]), stamp(before[name]), name)
+                self.assertEqual(fingerprint(after), baseline_fingerprint)
                 return after
 
             def direct(name, open_):
@@ -190,6 +203,7 @@ class RolloutRehearsal(unittest.TestCase):
             try:
                 running(old)
                 before = state()
+                baseline_fingerprint = fingerprint(before)
                 direct("frontend", True)
                 direct("backend", True)
 
@@ -230,6 +244,9 @@ class RolloutRehearsal(unittest.TestCase):
                 direct("backend", True)
                 internal_paths()
                 self.assertEqual(source.read_bytes(), source_bytes)
+                # Prove that a changed protected service fails comparison.
+                running(old, "worker")
+                self.assertNotEqual(fingerprint(state()), baseline_fingerprint)
             finally:
                 # Only our random project and its separately scoped network.
                 try:

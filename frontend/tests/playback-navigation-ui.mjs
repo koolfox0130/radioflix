@@ -136,7 +136,10 @@ try {
   await page.getByRole("button", { name: tomorrow.slice(5).replace("-", "/") + "(" + new Intl.DateTimeFormat("ja-JP", { weekday: "short", timeZone: "UTC" }).format(new Date(tomorrow + "T00:00:00Z")) + ")", exact: true }).click();
   await page.waitForURL(url => url.searchParams.get("date") === tomorrow && url.searchParams.get("station") === "TBS");
   const scheduleUrl = new URL(page.url());
-  const railScroll = await page.locator('[aria-label="放送日"]').evaluate(element => element.scrollLeft);
+  const dateRail = page.locator('[aria-label="放送日"]');
+  // Ensure the fixture has a meaningful nonzero position to restore.
+  await page.waitForFunction(() => (document.querySelector('[aria-label="放送日"]')?.scrollLeft ?? 0) > 0);
+  const railScroll = await dateRail.evaluate(element => element.scrollLeft);
   assert.equal(await page.getByRole("button", { name: "TBSラジオ", exact: true }).getAttribute("aria-pressed"), "true");
   assertCount.count++;
 
@@ -145,7 +148,10 @@ try {
   await page.waitForURL(url => url.searchParams.get("date") === tomorrow && url.searchParams.get("station") === "TBS");
   await page.getByRole("button", { name: "TBSラジオ", exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: "TBSラジオ", exact: true }).getAttribute("aria-pressed"), "true");
-  assert.equal(await page.locator('[aria-label="放送日"]').evaluate(element => element.scrollLeft), railScroll);
+  // The schedule restores scroll on animation frames after returning.
+  // Wait for the exact original position rather than sampling the first frame.
+  await page.waitForFunction(expected =>
+    document.querySelector('[aria-label="放送日"]')?.scrollLeft === expected, railScroll, { timeout: 5000 });
   assert.equal(new URL(page.url()).search, scheduleUrl.search);
   await checkPlayback("局・日付・レール位置復元");
   assertCount.count += 2;

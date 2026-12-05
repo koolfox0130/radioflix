@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 
 
 COMPOSE_FILES = (
@@ -270,8 +273,8 @@ WRITE_KEYS = {
 }
 
 
-def rollback_model(model: object, lives: dict, command: list[str], root: Path) -> dict | None:
-    """Return only a strictly scoped in-memory model, never a file."""
+def rollback_plan(model: object, lives: dict) -> tuple[dict, tuple[dict, dict]] | None:
+    """Generate only local image pins and the existing frontend tunnel."""
     if not isinstance(model, dict):
         return None
     services, networks = model.get("services"), model.get("networks")
@@ -296,13 +299,66 @@ def rollback_model(model: object, lives: dict, command: list[str], root: Path) -
             return None
         updates[name] = {"image": image_id, "pull_policy": "never"}
     updates["frontend"]["networks"] = {**front["networks"], TUNNEL: {}}
-    rendered = inspect_json([*command, "-f", "-", "config", "--format", "json"], root,
-                            input_text=json.dumps({"services": updates, "networks": {TUNNEL: tunnel}}))
     expected_services = {**services, **{name: {**services[name], **update}
                                        for name, update in updates.items()}}
     expected = {**model, "services": expected_services, "networks": {**networks, TUNNEL: tunnel}}
     expected_with_empty_ipam = {**expected, "networks": {**expected["networks"], TUNNEL: tunnel_with_empty_ipam}}
-    return rendered if rendered in (expected, expected_with_empty_ipam) else None
+    return {"services": updates, "networks": {TUNNEL: tunnel}}, (expected, expected_with_empty_ipam)
+
+
+def rollback_model(model: object, lives: dict, command: list[str], root: Path) -> dict | None:
+    """Return only a strictly scoped in-memory model, never a file."""
+    plan = rollback_plan(model, lives)
+    if plan is None:
+        return None
+    overlay, expected = plan
+    rendered = inspect_json([*command, "-f", "-", "config", "--format", "json"], root,
+                            input_text=json.dumps(overlay))
+    return rendered if rendered in expected else None
+
+
+def save_rollback_overlay(path: Path, overlay: dict, candidate: dict,
+                          command: list[str], root: Path) -> bool:
+    """Render the staged file before publishing it without overwriting any file."""
+    temporary = None
+    try:
+        parent = path.parent.resolve(strict=True)
+        info = parent.stat()
+        if (not path.is_absolute() or path.suffix != ".json"
+                or parent == Path("/") or parent.is_relative_to(root)
+                or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            return False
+        output = parent / path.name
+        if output.exists() or output.is_symlink():
+            return False
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent,
+                                         suffix=".json", prefix=".rollback-stage-", delete=False) as staged:
+            temporary = Path(staged.name)
+            json.dump(overlay, staged, sort_keys=True)
+            staged.write("\n")
+            staged.flush()
+            os.fsync(staged.fileno())
+        rendered = inspect_json([*command, "-f", str(temporary), "config", "--format", "json"], root)
+        if rendered != candidate:
+            return False
+        os.link(temporary, output, follow_symlinks=False)
+        temporary.unlink()
+        temporary = None
+        descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
 
 
 def port_bindings_match(live: dict, service: dict) -> bool:
@@ -365,7 +421,7 @@ def tunnel_matches(network: dict | None, frontend: dict | None) -> bool:
             and any(peer.get("Name") == "cloudflared" for peer in peers.values()))
 
 
-def check_rollback(model: object, command: list[str], root: Path) -> int:
+def check_rollback(model: object, command: list[str], root: Path, *, save: Path | None = None) -> int:
     lives = {role: one(inspect_json(["docker", "container", "inspect", container], root))
              for role, (container, _) in ROLLBACK_TARGETS.items()}
     gateway = one(inspect_json(["docker", "container", "inspect", "radioflix-rfriends-gateway-1"], root))
@@ -402,10 +458,16 @@ def check_rollback(model: object, command: list[str], root: Path) -> int:
                 live is not None and service is not None and port_bindings_match(live, service)
             )
 
+    if save is not None:
+        plan = rollback_plan(model, lives)
+        checks["rollback_overlay.saved_and_compose_verified"] = (
+            all(checks.values()) and plan is not None and candidate is not None
+            and save_rollback_overlay(save, plan[0], candidate, command, root)
+        )
     for name, passed in sorted(checks.items()):
         print(f"{name}: {'PASS' if passed else 'NEEDS ACTION'}")
     print("backup_restore_verified: false")
-    print("read_only: true")
+    print(f"read_only: {'true' if save is None else 'false'}")
     print("deployment_performed: false")
     print("deployment_authorized: false")
     return 0 if all(checks.values()) else 2
@@ -419,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="check a transient local-image candidate without saving or applying it")
     mode.add_argument("--check-rollback-candidate", action="store_true",
                       help="compare a transient rollback candidate without saving or applying it")
+    mode.add_argument("--save-rollback-overlay", type=Path, metavar="ABSOLUTE_JSON_PATH",
+                      help="after all checks pass, save only the rollback overlay; never apply it")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     compose_files = [root / name for name in COMPOSE_FILES]
@@ -429,8 +493,8 @@ def main(argv: list[str] | None = None) -> int:
     for path in compose_files:
         command.extend(("-f", str(path)))
     model = inspect_json([*command, "config", "--format", "json"], root)
-    if args.check_rollback_candidate:
-        return check_rollback(model, command, root)
+    if args.check_rollback_candidate or args.save_rollback_overlay is not None:
+        return check_rollback(model, command, root, save=args.save_rollback_overlay)
     success = True
     other_checks_pass = True
     lives = {}
