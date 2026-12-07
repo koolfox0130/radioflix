@@ -109,6 +109,23 @@ class RollbackTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(output_path.stat().st_mode), 0o600)
                 self.assertEqual(set(json.loads(output_path.read_text())), {"services", "networks"})
                 before = output_path.read_bytes()
+                verify_args = ["--root", work, "--verify-saved-rollback-overlay", str(output_path)]
+                verification = StringIO()
+                with redirect_stdout(verification):
+                    self.assertEqual(parity.main(verify_args), 0)
+                self.assertIn("rollback_overlay.saved_matches_current_candidate: PASS", verification.getvalue())
+                self.assertIn("read_only: true", verification.getvalue())
+                self.assertIn("deployment_authorized: false", verification.getvalue())
+                self.assertEqual(output_path.read_bytes(), before)
+                output_path.chmod(0o644)
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(parity.main(verify_args), 2)
+                output_path.chmod(0o600)
+                output_path.write_bytes(before + b" ")
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(parity.main(verify_args), 2)
+                self.assertEqual(output_path.read_bytes(), before + b" ")
+                output_path.write_bytes(before)
                 with redirect_stdout(StringIO()):
                     self.assertEqual(parity.main(argv), 2)
                 self.assertEqual(output_path.read_bytes(), before)
@@ -142,6 +159,34 @@ class RollbackTests(unittest.TestCase):
                 self.assertFalse(parity.save_rollback_overlay(dest, overlay, candidate, ["docker", "compose"], Path(checkout)))
                 probe.assert_not_called()
                 self.assertEqual(list(folder.iterdir()), [])
+
+    def test_verify_saved_overlay_rejects_symlink_render_drift_and_file_replacement(self):
+        model, lives, *_ = models()
+        overlay, (candidate, _) = parity.rollback_plan(model, lives)
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as checkout:
+            path = Path(work) / "rollback.json"
+            path.write_text(json.dumps(overlay, sort_keys=True) + "\n")
+            path.chmod(0o600)
+            link = path.with_name("linked.json")
+            link.symlink_to(path)
+            with mock.patch.object(parity, "inspect_json", return_value={"changed": True}) as render:
+                self.assertFalse(parity.verify_saved_rollback_overlay(
+                    link, overlay, candidate, ["docker", "compose"], Path(checkout)))
+                render.assert_not_called()
+                self.assertFalse(parity.verify_saved_rollback_overlay(
+                    path, overlay, candidate, ["docker", "compose"], Path(checkout)))
+                render.assert_called_once()
+
+            def replace_file(*args, **kwargs):
+                new = path.with_name("replacement.json")
+                new.write_bytes(path.read_bytes())
+                new.chmod(0o600)
+                new.replace(path)
+                return candidate
+
+            with mock.patch.object(parity, "inspect_json", side_effect=replace_file):
+                self.assertFalse(parity.verify_saved_rollback_overlay(
+                    path, overlay, candidate, ["docker", "compose"], Path(checkout)))
 
     def test_scope_rejects_any_unexpected_change_and_bad_image_id(self):
         model, lives, _, _, _ = models()
@@ -205,6 +250,7 @@ class RollbackTests(unittest.TestCase):
             self.assertTrue(parity.save_rollback_overlay(dest, overlay, candidate, command, root))
             self.assertEqual(parity.inspect_json([*command, "-f", str(dest), "config", "--format", "json"], root),
                              candidate)
+            self.assertTrue(parity.verify_saved_rollback_overlay(dest, overlay, candidate, command, root))
 
 
 if __name__ == "__main__":

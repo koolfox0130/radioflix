@@ -361,6 +361,41 @@ def save_rollback_overlay(path: Path, overlay: dict, candidate: dict,
                 pass
 
 
+def verify_saved_rollback_overlay(path: Path, overlay: dict, candidate: dict,
+                                  command: list[str], root: Path) -> bool:
+    """Check a saved overlay against current inputs without creating any file."""
+    expected = (json.dumps(overlay, sort_keys=True) + "\n").encode("utf-8")
+    if not path.is_absolute() or path.suffix != ".json":
+        return False
+
+    def sample(output: Path):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(output, flags), "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != len(expected)):
+                return None
+            if source.read(len(expected) + 1) != expected:
+                return None
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    try:
+        parent = path.parent.resolve(strict=True)
+        info = parent.stat()
+        if (parent == Path("/") or parent.is_relative_to(root)
+                or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            return False
+        output = parent / path.name
+        before = sample(output)
+        if before is None:
+            return False
+        rendered = inspect_json([*command, "-f", str(output), "config", "--format", "json"], root)
+        return rendered == candidate and sample(output) == before
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def port_bindings_match(live: dict, service: dict) -> bool:
     """Compare requested HostConfig binds, not a network reachability test."""
     host = live.get("HostConfig")
@@ -421,7 +456,8 @@ def tunnel_matches(network: dict | None, frontend: dict | None) -> bool:
             and any(peer.get("Name") == "cloudflared" for peer in peers.values()))
 
 
-def check_rollback(model: object, command: list[str], root: Path, *, save: Path | None = None) -> int:
+def check_rollback(model: object, command: list[str], root: Path, *, save: Path | None = None,
+                   verify: Path | None = None) -> int:
     lives = {role: one(inspect_json(["docker", "container", "inspect", container], root))
              for role, (container, _) in ROLLBACK_TARGETS.items()}
     gateway = one(inspect_json(["docker", "container", "inspect", "radioflix-rfriends-gateway-1"], root))
@@ -464,6 +500,12 @@ def check_rollback(model: object, command: list[str], root: Path, *, save: Path 
             all(checks.values()) and plan is not None and candidate is not None
             and save_rollback_overlay(save, plan[0], candidate, command, root)
         )
+    if verify is not None:
+        plan = rollback_plan(model, lives)
+        checks["rollback_overlay.saved_matches_current_candidate"] = (
+            all(checks.values()) and plan is not None and candidate is not None
+            and verify_saved_rollback_overlay(verify, plan[0], candidate, command, root)
+        )
     for name, passed in sorted(checks.items()):
         print(f"{name}: {'PASS' if passed else 'NEEDS ACTION'}")
     print("backup_restore_verified: false")
@@ -483,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="compare a transient rollback candidate without saving or applying it")
     mode.add_argument("--save-rollback-overlay", type=Path, metavar="ABSOLUTE_JSON_PATH",
                       help="after all checks pass, save only the rollback overlay; never apply it")
+    mode.add_argument("--verify-saved-rollback-overlay", type=Path, metavar="ABSOLUTE_JSON_PATH",
+                        help="recheck a previously saved overlay against the current running state")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     compose_files = [root / name for name in COMPOSE_FILES]
@@ -493,8 +537,10 @@ def main(argv: list[str] | None = None) -> int:
     for path in compose_files:
         command.extend(("-f", str(path)))
     model = inspect_json([*command, "config", "--format", "json"], root)
-    if args.check_rollback_candidate or args.save_rollback_overlay is not None:
-        return check_rollback(model, command, root, save=args.save_rollback_overlay)
+    if (args.check_rollback_candidate or args.save_rollback_overlay is not None
+            or args.verify_saved_rollback_overlay is not None):
+        return check_rollback(model, command, root, save=args.save_rollback_overlay,
+                              verify=args.verify_saved_rollback_overlay)
     success = True
     other_checks_pass = True
     lives = {}
