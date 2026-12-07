@@ -58,7 +58,7 @@ class RollbackTests(unittest.TestCase):
         model, lives, images, gateway, tunnel = models()
         calls = []
 
-        def fake(command, root, *, input_text=None):
+        def fake(command, root, *, input_text=None, env=None):
             calls.append(command)
             if command[:2] == ["docker", "compose"]:
                 self.assertEqual(command[-3:], ["config", "--format", "json"])
@@ -118,6 +118,22 @@ class RollbackTests(unittest.TestCase):
                 self.assertIn("read_only: true", verification.getvalue())
                 self.assertIn("deployment_authorized: false", verification.getvalue())
                 self.assertEqual(output_path.read_bytes(), before)
+                for name in (*parity.COMPOSE_FILES, parity.ROLLBACK_ENV):
+                    path = Path(elsewhere) / name
+                    path.touch(mode=0o600)
+                bundle_args = ["--root", work, "--verify-saved-rollback-inputs", elsewhere]
+                verification = StringIO()
+                with redirect_stdout(verification):
+                    self.assertEqual(parity.main(bundle_args), 0)
+                bundle_log = verification.getvalue()
+                self.assertIn("rollback_inputs.saved_match_current_candidate: PASS", bundle_log)
+                self.assertIn("read_only: true", bundle_log)
+                self.assertIn("deployment_performed: false", bundle_log)
+                self.assertNotIn(elsewhere, bundle_log)
+                self.assertNotIn("do-not-echo", bundle_log)
+                (Path(elsewhere) / parity.COMPOSE_FILES[0]).unlink()
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(parity.main(bundle_args), 2)
                 output_path.chmod(0o644)
                 with redirect_stdout(StringIO()):
                     self.assertEqual(parity.main(verify_args), 2)
@@ -188,6 +204,72 @@ class RollbackTests(unittest.TestCase):
             with mock.patch.object(parity, "inspect_json", side_effect=replace_file):
                 self.assertFalse(parity.verify_saved_rollback_overlay(
                     path, overlay, candidate, ["docker", "compose"], Path(checkout)))
+
+    def test_saved_bundle_verification_rejects_unsafe_or_changed_inputs(self):
+        baseline, lives, *_ = models()
+        overlay, (candidate, _) = parity.rollback_plan(baseline, lives)
+        with tempfile.TemporaryDirectory() as work:
+            root, bundle = (Path(work) / name for name in ("checkout", "private"))
+            root.mkdir()
+            bundle.mkdir(mode=0o700)
+            source_name = parity.COMPOSE_FILES[-1]
+            source_bytes = "services: {}\n"
+            for name in parity.COMPOSE_FILES:
+                (root / name).write_text(source_bytes)
+                (bundle / name).write_text(source_bytes)
+            env_path = bundle / parity.ROLLBACK_ENV
+            env_path.write_text("RFRIENDS_AREA=JP28\n")
+            overlay_path = bundle / parity.ROLLBACK_OVERLAY
+            overlay_path.write_text(json.dumps(overlay, sort_keys=True) + "\n")
+            for path in bundle.iterdir():
+                path.chmod(0o600)
+
+            def verify():
+                return parity.verify_saved_rollback_inputs(
+                    bundle, overlay, candidate, baseline, ["docker", "compose"], root)
+
+            with mock.patch.object(parity, "inspect_json", side_effect=[candidate, baseline]) as render:
+                self.assertTrue(verify())
+                self.assertEqual(render.call_count, 2)
+                args, kwargs = render.call_args_list[0]
+                self.assertEqual(set(kwargs["env"]) - {"PATH", "HOME"}, set())
+                self.assertEqual(args[0][-3:], ["config", "--format", "json"])
+                self.assertEqual(args[0][args[0].index("--env-file") + 1], str(env_path))
+                self.assertEqual([args[0][j+1] for j, x in enumerate(args[0]) if x == "-f"],
+                                 [str(bundle / n) for n in (*parity.COMPOSE_FILES, parity.ROLLBACK_OVERLAY)])
+            with mock.patch.object(parity, "inspect_json", side_effect=[candidate, {}]):
+                self.assertFalse(verify())
+            with mock.patch.object(parity, "inspect_json") as render:
+                for content in ("RFRIENDS_ENABLE_WRITES=1\n", "COMPOSE_FILE=other.yml\n",
+                                "RFRIENDS_AREA=JP28\nRFRIENDS_AREA=JP13\n", "SECRET=not-real\n"):
+                    env_path.write_text(content)
+                    self.assertFalse(verify())
+                env_path.write_text("RFRIENDS_AREA=JP28\n")
+                env_path.chmod(0o644)
+                self.assertFalse(verify())
+                env_path.chmod(0o600)
+                source = bundle / source_name
+                source.write_text(source_bytes + "# not identical\n")
+                self.assertFalse(verify())
+                source.unlink()
+                source.symlink_to(root / source_name)
+                self.assertFalse(verify())
+                source.unlink()
+                source.write_text(source_bytes)
+                source.chmod(0o600)
+                render.assert_not_called()
+
+            def replace(command, *args, **kwargs):
+                if "--env-file" in command:
+                    tmp = env_path.with_suffix(".new")
+                    tmp.write_bytes(env_path.read_bytes())
+                    tmp.chmod(0o600)
+                    tmp.replace(env_path)
+                    return candidate
+                return baseline
+
+            with mock.patch.object(parity, "inspect_json", side_effect=replace):
+                self.assertFalse(verify())
 
     def test_scope_rejects_any_unexpected_change_and_bad_image_id(self):
         model, lives, _, _, _ = models()
@@ -296,6 +378,19 @@ class RollbackTests(unittest.TestCase):
                 for name in (*parity.COMPOSE_FILES, env_name):
                     shutil.copyfile(root / name, saved / name)
                     (saved / name).chmod(0o600)
+                saved_env = saved / parity.ROLLBACK_ENV
+                (saved / env_name).rename(saved_env)
+                saved_env.write_text("RFRIENDS_AREA=JP28\nRFRIENDS_ENABLE_WRITES=0\n")
+                self.assertTrue(parity.verify_saved_rollback_inputs(
+                    saved, overlay, candidate, base, command(root), root))
+                # Rendering all files may still succeed with wrong environment;
+                # equality with the original model is the acceptance check.
+                saved_env.write_text("RFRIENDS_AREA=JP13\nRFRIENDS_ENABLE_WRITES=0\n")
+                self.assertFalse(parity.verify_saved_rollback_inputs(
+                    saved, overlay, candidate, base, command(root), root))
+                saved_env.rename(saved / env_name)
+                (saved / env_name).write_text((root / env_name).read_text())
+                for name in (*parity.COMPOSE_FILES, env_name):
                     (root / name).unlink()  # Only disposable fixture files.
                 self.assertIsNone(render(command(root)))
                 replay = command(saved) + ["-f", str(output)]

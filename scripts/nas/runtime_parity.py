@@ -28,10 +28,11 @@ TARGETS = {
 }
 
 
-def inspect_json(command: list[str], root: Path, *, input_text: str | None = None) -> object | None:
+def inspect_json(command: list[str], root: Path, *, input_text: str | None = None,
+                 env: dict[str, str] | None = None) -> object | None:
     try:
         result = subprocess.run(command, cwd=root, capture_output=True, text=True,
-                                input=input_text, timeout=30, check=False)
+                                input=input_text, env=env, timeout=30, check=False)
         if result.returncode:
             return None
         return json.loads(result.stdout)
@@ -396,6 +397,91 @@ def verify_saved_rollback_overlay(path: Path, overlay: dict, candidate: dict,
         return False
 
 
+ROLLBACK_ENV = "compose.env"
+ROLLBACK_OVERLAY = "rollback.json"
+ROLLBACK_ENV_VALUES = {
+    "RFRIENDS_AREA": r"JP[0-9]{1,2}",
+    "RFRIENDS_ENABLE_WRITES": r"0",
+    "RADIOFLIX_BACKEND_IMAGE": r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}(?:@sha256:[0-9a-f]{64})?",
+    "RADIOFLIX_GIT_SHA": r"(?:unknown|[0-9a-f]{7,64})",
+}
+
+
+def replay_env_is_scoped(data: bytes) -> bool:
+    """Accept only simple, non-secret interpolation inputs; no host dotenv dump."""
+    seen = set()
+    if not data:
+        return True
+    for line in data.decode("ascii").removesuffix("\n").split("\n"):
+        name, separator, value = line.partition("=")
+        if (not separator or name in seen or name not in ROLLBACK_ENV_VALUES
+                or re.fullmatch(ROLLBACK_ENV_VALUES[name], value) is None):
+            return False
+        seen.add(name)
+    return True
+
+
+def bundle_file(path: Path, *, private: bool) -> tuple[tuple, bytes]:
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    limit = 1024 * 1024
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or (private and (info.st_uid != os.geteuid() or info.st_nlink != 1
+                                 or stat.S_IMODE(info.st_mode) != 0o600))):
+            raise ValueError("unexpected Compose input type or metadata")
+        data = source.read(limit + 1)
+        if len(data) != info.st_size or identity(os.fstat(source.fileno())) != identity(info):
+            raise ValueError("Compose input changed during read")
+        return identity(info), data
+
+
+def verify_saved_rollback_inputs(directory: Path, overlay: dict, candidate: dict,
+                                 baseline: dict, command: list[str], root: Path) -> bool:
+    """Before cutover, compare saved inputs and full renders without persisting them."""
+    project = baseline.get("name")
+    if (not directory.is_absolute() or directory == Path("/") or directory.is_relative_to(root)
+            or not isinstance(project, str) or re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project) is None):
+        return False
+    inputs = (*COMPOSE_FILES, ROLLBACK_ENV, ROLLBACK_OVERLAY)
+
+    def snapshot():
+        info = directory.lstat()
+        if (directory.resolve(strict=True) != directory or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
+                or set(os.listdir(directory)) != set(inputs)):
+            raise ValueError("unexpected Compose bundle directory")
+        live = {name: bundle_file(root / name, private=False) for name in COMPOSE_FILES}
+        saved = {name: bundle_file(directory / name, private=True) for name in inputs}
+        return (info.st_dev, info.st_ino), live, saved
+
+    try:
+        before = snapshot()
+        _, live, saved = before
+        if any(live[name][1] != saved[name][1] for name in COMPOSE_FILES):
+            return False
+        if (saved[ROLLBACK_OVERLAY][1] != (json.dumps(overlay, sort_keys=True) + "\n").encode("utf-8")
+                or not replay_env_is_scoped(saved[ROLLBACK_ENV][1])):
+            return False
+        replay = ["docker", "compose", "--project-directory", str(root), "-p", project,
+                  "--env-file", str(directory / ROLLBACK_ENV)]
+        for name in (*COMPOSE_FILES, ROLLBACK_OVERLAY):
+            replay.extend(("-f", str(directory / name)))
+        config = ["config", "--format", "json"]
+        # Do not let caller-supplied interpolation or COMPOSE_* overrides
+        # silently make a deficient saved bundle pass.
+        cli_env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+        return (inspect_json([*replay, *config], root, env=cli_env) == candidate
+                and inspect_json([*command, *config], root) == baseline
+                and snapshot() == before)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def port_bindings_match(live: dict, service: dict) -> bool:
     """Compare requested HostConfig binds, not a network reachability test."""
     host = live.get("HostConfig")
@@ -457,7 +543,7 @@ def tunnel_matches(network: dict | None, frontend: dict | None) -> bool:
 
 
 def check_rollback(model: object, command: list[str], root: Path, *, save: Path | None = None,
-                   verify: Path | None = None) -> int:
+                   verify: Path | None = None, verify_inputs: Path | None = None) -> int:
     lives = {role: one(inspect_json(["docker", "container", "inspect", container], root))
              for role, (container, _) in ROLLBACK_TARGETS.items()}
     gateway = one(inspect_json(["docker", "container", "inspect", "radioflix-rfriends-gateway-1"], root))
@@ -506,6 +592,12 @@ def check_rollback(model: object, command: list[str], root: Path, *, save: Path 
             all(checks.values()) and plan is not None and candidate is not None
             and verify_saved_rollback_overlay(verify, plan[0], candidate, command, root)
         )
+    if verify_inputs is not None:
+        plan = rollback_plan(model, lives)
+        checks["rollback_inputs.saved_match_current_candidate"] = (
+            all(checks.values()) and plan is not None and candidate is not None
+            and verify_saved_rollback_inputs(verify_inputs, plan[0], candidate, model, command, root)
+        )
     for name, passed in sorted(checks.items()):
         print(f"{name}: {'PASS' if passed else 'NEEDS ACTION'}")
     print("backup_restore_verified: false")
@@ -527,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="after all checks pass, save only the rollback overlay; never apply it")
     mode.add_argument("--verify-saved-rollback-overlay", type=Path, metavar="ABSOLUTE_JSON_PATH",
                         help="recheck a previously saved overlay against the current running state")
+    mode.add_argument("--verify-saved-rollback-inputs", type=Path, metavar="ABSOLUTE_DIRECTORY",
+                      help="compare a previously saved bundle with current pre-cutover inputs")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     compose_files = [root / name for name in COMPOSE_FILES]
@@ -538,9 +632,11 @@ def main(argv: list[str] | None = None) -> int:
         command.extend(("-f", str(path)))
     model = inspect_json([*command, "config", "--format", "json"], root)
     if (args.check_rollback_candidate or args.save_rollback_overlay is not None
-            or args.verify_saved_rollback_overlay is not None):
+            or args.verify_saved_rollback_overlay is not None
+            or args.verify_saved_rollback_inputs is not None):
         return check_rollback(model, command, root, save=args.save_rollback_overlay,
-                              verify=args.verify_saved_rollback_overlay)
+                              verify=args.verify_saved_rollback_overlay,
+                              verify_inputs=args.verify_saved_rollback_inputs)
     success = True
     other_checks_pass = True
     lives = {}
