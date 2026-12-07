@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -251,6 +252,67 @@ class RollbackTests(unittest.TestCase):
             self.assertEqual(parity.inspect_json([*command, "-f", str(dest), "config", "--format", "json"], root),
                              candidate)
             self.assertTrue(parity.verify_saved_rollback_overlay(dest, overlay, candidate, command, root))
+
+
+    def test_real_compose_replays_saved_inputs_after_fixture_sources_are_lost(self):
+        if shutil.which("docker") is None:
+            self.skipTest("Docker CLI unavailable")
+        _, lives, *_ = models()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "checkout"
+            saved = Path(work) / "private"
+            root.mkdir()
+            saved.mkdir(mode=0o700)
+            for name in parity.COMPOSE_FILES:
+                shutil.copyfile(SCRIPT_ROOT / name, root / name)
+            # Synthetic input only: never read the host's dotenv or live secrets.
+            env_name = "rollback-fixture.env"
+            (root / env_name).write_text("RFRIENDS_AREA=JP28\nRFRIENDS_ENABLE_WRITES=1\n")
+
+            def command(folder, names=parity.COMPOSE_FILES):
+                cmd = ["docker", "compose", "--project-directory", str(root),
+                       "-p", "radioflix-rollback-replay", "--env-file", str(folder / env_name)]
+                for name in names:
+                    cmd.extend(("-f", str(folder / name)))
+                return cmd
+
+            def render(cmd):
+                return parity.inspect_json([*cmd, "config", "--format", "json"], root)
+
+            # Shell variables override dotenv values in Compose. Use a known
+            # environment, retaining only CLI discovery settings.
+            cli_env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+            with mock.patch.dict(os.environ, cli_env, clear=True):
+                base = render(command(root))
+                self.assertIsNotNone(base)
+                self.assertEqual(base["services"]["backend"]["environment"]["RFRIENDS_AREA"], "JP28")
+                self.assertEqual(base["services"]["backend"]["environment"]["RFRIENDS_ENABLE_WRITES"], "0")
+                candidate = parity.rollback_model(base, lives, command(root), root)
+                self.assertIsNotNone(candidate)
+                overlay, _ = parity.rollback_plan(base, lives)
+                output = saved / "rollback.json"
+                self.assertTrue(parity.save_rollback_overlay(output, overlay, candidate, command(root), root))
+
+                for name in (*parity.COMPOSE_FILES, env_name):
+                    shutil.copyfile(root / name, saved / name)
+                    (saved / name).chmod(0o600)
+                    (root / name).unlink()  # Only disposable fixture files.
+                self.assertIsNone(render(command(root)))
+                replay = command(saved) + ["-f", str(output)]
+                self.assertEqual(render(replay), candidate)
+
+                # Same files in a different order reopen a write gate in
+                # this fixture. Do not mistake rendered output for a match.
+                reordered = command(saved, (parity.COMPOSE_FILES[0], *reversed(parity.COMPOSE_FILES[1:])))
+                wrong_order = render(reordered + ["-f", str(output)])
+                self.assertIsNotNone(wrong_order)
+                self.assertEqual(wrong_order["services"]["backend"]["environment"]["RFRIENDS_ENABLE_WRITES"], "1")
+                self.assertNotEqual(wrong_order, candidate)
+                (saved / env_name).write_text("RFRIENDS_AREA=JP13\nRFRIENDS_ENABLE_WRITES=1\n")
+                wrong_env = render(replay)
+                self.assertIsNotNone(wrong_env)
+                self.assertEqual(wrong_env["services"]["backend"]["environment"]["RFRIENDS_AREA"], "JP13")
+                self.assertNotEqual(wrong_env, candidate)
 
 
 if __name__ == "__main__":
