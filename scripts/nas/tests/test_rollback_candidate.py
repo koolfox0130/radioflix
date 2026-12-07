@@ -271,6 +271,77 @@ class RollbackTests(unittest.TestCase):
             with mock.patch.object(parity, "inspect_json", side_effect=replace):
                 self.assertFalse(verify())
 
+    def test_save_bundle_only_copies_reviewed_yaml_and_selected_values(self):
+        baseline, lives, *_ = models()
+        baseline["services"]["backend"]["environment"]["RFRIENDS_AREA"] = "JP28"
+        baseline["services"]["backend"]["build"] = {"args": {"RADIOFLIX_GIT_SHA": "abcdeff",
+                                                            "OTHER": "fixture-secret"}}
+        overlay, (candidate, _) = parity.rollback_plan(baseline, lives)
+        with tempfile.TemporaryDirectory() as work:
+            area = Path(work)
+            root, parent = area / "checkout", area / "private"
+            root.mkdir()
+            parent.mkdir(mode=0o700)
+            (root / ".env").write_text("PRIVATE=fixture-secret\n")
+            secrets = root / "secrets"
+            secrets.mkdir()
+            (secrets / "rfriends_token").write_text("fixture-secret\n")
+            for name in parity.COMPOSE_FILES:
+                shutil.copyfile(SCRIPT_ROOT / name, root / name)
+            destination = parent / "bundle"
+            with mock.patch.object(parity, "inspect_json") as render, redirect_stdout(StringIO()) as output:
+                self.assertEqual(parity.main(["--root", str(root), "--check-rollback-reviewed-bases"]), 0)
+                self.assertIn("rollback_inputs.reviewed_bases_match: PASS", output.getvalue())
+                self.assertIn("read_only: true", output.getvalue())
+                render.assert_not_called()
+                self.assertFalse(destination.exists())
+
+            def save(path=destination):
+                return parity.save_rollback_inputs(
+                    path, overlay, candidate, baseline, ["docker", "compose"], root)
+
+            with mock.patch.object(parity, "inspect_json", side_effect=[candidate, baseline]):
+                self.assertTrue(save())
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o700)
+            self.assertEqual(set(x.name for x in destination.iterdir()),
+                             {*parity.COMPOSE_FILES, parity.ROLLBACK_ENV, parity.ROLLBACK_OVERLAY})
+            previous = {}
+            for x in destination.iterdir():
+                self.assertEqual(stat.S_IMODE(x.stat().st_mode), 0o600)
+                previous[x.name] = x.read_bytes()
+                self.assertNotIn(b"fixture-secret", previous[x.name])
+            self.assertEqual(previous[parity.ROLLBACK_ENV],
+                             b"RFRIENDS_AREA=JP28\nRADIOFLIX_GIT_SHA=abcdeff\nRFRIENDS_ENABLE_WRITES=0\n")
+            with mock.patch.object(parity, "inspect_json") as render:
+                self.assertFalse(save())  # no overwrite, no re-render
+                self.assertEqual({x.name: x.read_bytes() for x in destination.iterdir()}, previous)
+                bad = parent / "new"
+                candidate["services"]["backend"]["environment"]["RFRIENDS_AREA"] = "JP28\nNEW=bad"
+                self.assertFalse(save(bad))
+                candidate["services"]["backend"]["environment"]["RFRIENDS_AREA"] = "JP28"
+                parent.chmod(0o755)
+                self.assertFalse(save(bad))
+                parent.chmod(0o700)
+                render.assert_not_called()
+                self.assertFalse(bad.exists())
+            with mock.patch.object(parity, "inspect_json", return_value={"drift": True}):
+                self.assertFalse(save(bad))
+                self.assertFalse(bad.exists())
+            # Unknown YAML may contain credentials. Refuse it before any
+            # output is written, including if Compose would have ignored it.
+            with (root / parity.COMPOSE_FILES[0]).open("a") as f:
+                f.write("# fixture-secret\n")
+            with mock.patch.object(parity, "inspect_json") as render:
+                self.assertFalse(save(bad))
+                render.assert_not_called()
+                self.assertFalse(bad.exists())
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(parity.main(
+                        ["--root", str(root), "--save-rollback-inputs", str(bad)]), 2)
+                self.assertIn("rollback_inputs.reviewed_bases_match: NEEDS ACTION", output.getvalue())
+                self.assertNotIn("fixture-secret", output.getvalue())
+                render.assert_not_called()
+
     def test_scope_rejects_any_unexpected_change_and_bad_image_id(self):
         model, lives, _, _, _ = models()
         malicious = deepcopy(model)
@@ -372,6 +443,11 @@ class RollbackTests(unittest.TestCase):
                 candidate = parity.rollback_model(base, lives, command(root), root)
                 self.assertIsNotNone(candidate)
                 overlay, _ = parity.rollback_plan(base, lives)
+                approved_parent = Path(work) / "save-parent"
+                approved_parent.mkdir(mode=0o700)
+                auto = approved_parent / "bundle"
+                self.assertTrue(parity.save_rollback_inputs(auto, overlay, candidate, base, command(root), root))
+                self.assertTrue(parity.verify_saved_rollback_inputs(auto, overlay, candidate, base, command(root), root))
                 output = saved / "rollback.json"
                 self.assertTrue(parity.save_rollback_overlay(output, overlay, candidate, command(root), root))
 

@@ -9,6 +9,7 @@ This is diagnostic evidence, never a deployment approval or recreation plan.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -482,6 +483,105 @@ def verify_saved_rollback_inputs(directory: Path, overlay: dict, candidate: dict
         return False
 
 
+# Exact tracked Compose files reviewed at e01226e. If the NAS differs,
+# do not copy unknown YAML or "fix" the working checkout to match.
+REVIEWED_ROLLBACK_BASES = {
+    "docker-compose.yml": "92dc824bfde70045fd6843206a49385a55feecf7a67dde53825ae1ebe17a3498",
+    "docker-compose.rfriends.yml": "aaf7d9d3f1a88f0d1bfd67bed13fdb61c4cc4649a0059221cb9e8b8026ec3299",
+    "docker-compose.timefree-disabled.yml": "c5bc6a795a78a5432b52b758a84d09cced4be2542386348623f0722fbb2d5669",
+}
+
+
+def reviewed_rollback_bases(root: Path) -> dict[str, bytes] | None:
+    try:
+        bases = {name: bundle_file(root / name, private=False)[1] for name in COMPOSE_FILES}
+        if {name: hashlib.sha256(data).hexdigest() for name, data in bases.items()} == REVIEWED_ROLLBACK_BASES:
+            return bases
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def rollback_environment(candidate: dict) -> bytes | None:
+    """Extract only two non-secret values; the overlay already pins the image."""
+    try:
+        backend = candidate["services"]["backend"]
+        values = {"RFRIENDS_AREA": backend["environment"]["RFRIENDS_AREA"],
+                  "RADIOFLIX_GIT_SHA": backend["build"]["args"]["RADIOFLIX_GIT_SHA"],
+                  "RFRIENDS_ENABLE_WRITES": "0"}
+        if all(isinstance(value, str) and re.fullmatch(ROLLBACK_ENV_VALUES[key], value)
+               for key, value in values.items()):
+            return "".join(f"{key}={value}\n" for key, value in values.items()).encode("ascii")
+    except (KeyError, TypeError):
+        pass
+    return None
+
+
+def save_rollback_inputs(directory: Path, overlay: dict, candidate: dict, baseline: dict,
+                         command: list[str], root: Path) -> bool:
+    """Create a fresh private bundle, verify by reading it back, never apply it."""
+    if not directory.is_absolute() or directory == Path("/") or directory.is_relative_to(root):
+        return False
+    bases, env = reviewed_rollback_bases(root), rollback_environment(candidate)
+    if bases is None or env is None:
+        return False
+    files = {**bases, ROLLBACK_ENV: env,
+             ROLLBACK_OVERLAY: (json.dumps(overlay, sort_keys=True) + "\n").encode("utf-8")}
+    pfd = dfd = None
+    written = []
+    success = False
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def same_directory():
+        current = directory.lstat()
+        opened = os.fstat(dfd)
+        return (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
+
+    try:
+        parent = directory.parent
+        if parent == Path("/") or parent.resolve(strict=True) != parent:
+            return False
+        pfd = os.open(parent, flags)
+        info = os.fstat(pfd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            return False
+        os.mkdir(directory.name, mode=0o700, dir_fd=pfd)  # Exclusive, even for a file or link.
+        dfd = os.open(directory.name, flags, dir_fd=pfd)
+        for name, data in files.items():
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=dfd)
+            written.append(name)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        if (not same_directory() or not verify_saved_rollback_inputs(
+                directory, overlay, candidate, baseline, command, root) or not same_directory()):
+            return False
+        os.fsync(dfd)
+        os.fsync(pfd)
+        success = True
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+    finally:
+        if dfd is not None:
+            if not success:
+                for name in written:
+                    try:
+                        os.unlink(name, dir_fd=dfd)
+                    except OSError:
+                        pass
+                try:
+                    if same_directory():
+                        os.rmdir(directory.name, dir_fd=pfd)
+                except OSError:
+                    pass
+            os.close(dfd)
+        if pfd is not None:
+            os.close(pfd)
+
+
 def port_bindings_match(live: dict, service: dict) -> bool:
     """Compare requested HostConfig binds, not a network reachability test."""
     host = live.get("HostConfig")
@@ -543,7 +643,8 @@ def tunnel_matches(network: dict | None, frontend: dict | None) -> bool:
 
 
 def check_rollback(model: object, command: list[str], root: Path, *, save: Path | None = None,
-                   verify: Path | None = None, verify_inputs: Path | None = None) -> int:
+                   verify: Path | None = None, verify_inputs: Path | None = None,
+                   save_inputs: Path | None = None) -> int:
     lives = {role: one(inspect_json(["docker", "container", "inspect", container], root))
              for role, (container, _) in ROLLBACK_TARGETS.items()}
     gateway = one(inspect_json(["docker", "container", "inspect", "radioflix-rfriends-gateway-1"], root))
@@ -598,17 +699,23 @@ def check_rollback(model: object, command: list[str], root: Path, *, save: Path 
             all(checks.values()) and plan is not None and candidate is not None
             and verify_saved_rollback_inputs(verify_inputs, plan[0], candidate, model, command, root)
         )
+    if save_inputs is not None:
+        plan = rollback_plan(model, lives)
+        checks["rollback_inputs.saved_and_compose_verified"] = (
+            all(checks.values()) and plan is not None and candidate is not None
+            and save_rollback_inputs(save_inputs, plan[0], candidate, model, command, root)
+        )
     for name, passed in sorted(checks.items()):
         print(f"{name}: {'PASS' if passed else 'NEEDS ACTION'}")
     print("backup_restore_verified: false")
-    print(f"read_only: {'true' if save is None else 'false'}")
+    print(f"read_only: {'true' if save is None and save_inputs is None else 'false'}")
     print("deployment_performed: false")
     print("deployment_authorized: false")
     return 0 if all(checks.values()) else 2
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Read-only RadioFlix runtime parity diagnostic")
+    parser = argparse.ArgumentParser(description="RadioFlix runtime parity and rollback-input diagnostics")
     parser.add_argument("--root", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-live-image-pins", action="store_true",
@@ -621,8 +728,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="recheck a previously saved overlay against the current running state")
     mode.add_argument("--verify-saved-rollback-inputs", type=Path, metavar="ABSOLUTE_DIRECTORY",
                       help="compare a previously saved bundle with current pre-cutover inputs")
+    mode.add_argument("--check-rollback-reviewed-bases", action="store_true",
+                      help="read only: identify whether the current base files are reviewed copies")
+    mode.add_argument("--save-rollback-inputs", type=Path, metavar="NEW_ABSOLUTE_DIRECTORY",
+                      help="save and verify only reviewed rollback inputs; never apply them")
     args = parser.parse_args(argv)
     root = args.root.resolve()
+    if args.check_rollback_reviewed_bases or args.save_rollback_inputs is not None:
+        matches = reviewed_rollback_bases(root) is not None
+        if args.check_rollback_reviewed_bases or not matches:
+            print(f"rollback_inputs.reviewed_bases_match: {'PASS' if matches else 'NEEDS ACTION'}")
+            print("read_only: true")
+            print("deployment_performed: false")
+            print("deployment_authorized: false")
+            return 0 if matches else 2
     compose_files = [root / name for name in COMPOSE_FILES]
     if not all(path.is_file() for path in compose_files):
         print("STOP: persistent Compose input missing")
@@ -633,10 +752,10 @@ def main(argv: list[str] | None = None) -> int:
     model = inspect_json([*command, "config", "--format", "json"], root)
     if (args.check_rollback_candidate or args.save_rollback_overlay is not None
             or args.verify_saved_rollback_overlay is not None
-            or args.verify_saved_rollback_inputs is not None):
+            or args.verify_saved_rollback_inputs is not None or args.save_rollback_inputs is not None):
         return check_rollback(model, command, root, save=args.save_rollback_overlay,
                               verify=args.verify_saved_rollback_overlay,
-                              verify_inputs=args.verify_saved_rollback_inputs)
+                              verify_inputs=args.verify_saved_rollback_inputs, save_inputs=args.save_rollback_inputs)
     success = True
     other_checks_pass = True
     lives = {}
