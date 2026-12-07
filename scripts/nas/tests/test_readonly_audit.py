@@ -66,6 +66,43 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(checks["frontend_host_ports_closed"])
         self.assertTrue(checks["backend_rfriends_writes_disabled"])
 
+    def test_missing_worker_history_and_unclosed_backend_are_distinct_failures(self):
+        items = {
+            "cloudflared": container(),
+            "radioflix-frontend": container(),
+            "radioflix-backend": container(env=["RFRIENDS_ENABLE_WRITES=0", "RADIOFLIX_TIMEFREE_ENABLE_WRITES=0"]),
+            "radioflix-rfriends-gateway-1": container(env=["RFRIENDS_ENABLE_WRITES=0"], readonly=True),
+            "radioflix-timefree-worker-1": container(
+                env=["RADIOFLIX_TIMEFREE_ENABLE_WRITES=0", "RADIOFLIX_TIMEFREE_BOOT_MODE=disabled"],
+                readonly=True, compose_files="/exists/compose.yml,/missing/worker-image-pin.yml",
+            ),
+            "radioflix-tunnel": {"Internal": True, "Driver": "bridge", "Containers": {
+                "a": {"Name": "cloudflared"}, "b": {"Name": "radioflix-frontend"},
+            }},
+        }
+        backend = items["radioflix-backend"]
+        for backend_closed in (False, True):
+            with self.subTest(backend_closed=backend_closed):
+                backend["NetworkSettings"]["Ports"] = (
+                    {} if backend_closed else {"8000/tcp": [{"HostPort": "8001"}]}
+                )
+                with mock.patch.object(audit, "inspect", side_effect=lambda kind, name: items.get(name)):
+                    with mock.patch.object(Path, "is_file", autospec=True,
+                                           side_effect=lambda path: str(path) == "/exists/compose.yml"):
+                        with mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "radioflix-audit-v1"}):
+                            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                                # A valid report can be transferred even when checks fail.
+                                self.assertEqual(audit.main(), 0)
+                                payload = out.getvalue()
+                self.assertNotIn("/missing/", payload)
+                report = json.loads(payload)
+                self.assertEqual(report["schema"], "radioflix-nas-readonly-v1")
+                self.assertEqual(len(report["checks"]), 14)
+                failed = {"worker_compose_files_present"}
+                if not backend_closed:
+                    failed.add("backend_host_ports_closed")
+                self.assertEqual({key for key, ok in report["checks"].items() if not ok}, failed)
+
     def test_missing_items_fail_closed(self):
         with mock.patch.object(audit, "inspect", return_value=None):
             checks = audit.inspect_checks()

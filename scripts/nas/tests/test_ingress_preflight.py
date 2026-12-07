@@ -148,6 +148,50 @@ class IngressPreflightTests(unittest.TestCase):
         self.assertNotIn("/nas/persistent.yml", printed)
         self.assertFalse(any("up" in command or "build" in command or "restart" in command for command in seen))
 
+    def test_missing_worker_history_stops_cli_despite_other_candidate_checks(self):
+        containers, tunnel, candidate = model()
+        seen = []
+
+        def docker(command, **kwargs):
+            seen.append(command)
+            if command[1] == "compose" and command[-3:] == ["config", "--format", "json"]:
+                return candidate
+            if command[1:3] == ["container", "inspect"]:
+                role = next(role for role, name in preflight.CONTAINERS.items() if name == command[-1])
+                return [containers[role]]
+            if command[1:3] == ["network", "inspect"]:
+                return [tunnel]
+            if command[1:3] == ["image", "inspect"]:
+                return [{"Id": "sha256:abc"}]
+            self.fail("Unexpected Docker command")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in preflight.COMPOSE_FILES:
+                (root / name).touch()
+            present = root / "persistent.yml"
+            present.touch()
+            for container in containers.values():
+                container["Config"]["Labels"]["com.docker.compose.project.config_files"] = str(present)
+            missing = root / "historical-worker-image-pin.yml"
+            containers["worker"]["Config"]["Labels"]["com.docker.compose.project.config_files"] += (
+                f",{missing}"
+            )
+            with mock.patch.object(preflight, "docker_json", side_effect=docker):
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(preflight.main(["--root", directory]), 2)
+
+        lines = output.getvalue().splitlines()
+        self.assertEqual([line for line in lines if line.endswith("NEEDS ACTION")],
+                         ["all_runtime_compose_files_exist: NEEDS ACTION"])
+        self.assertIn("candidate_both_host_ports_closed: PASS", lines)
+        self.assertIn("writes_disabled: PASS", lines)
+        self.assertIn("deployment_authorized: false", lines)
+        self.assertIn("deployment_performed: false", lines)
+        self.assertNotIn(str(missing), output.getvalue())
+        self.assertTrue(seen)
+
     def test_missing_input_does_not_try_docker_or_disclose_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(preflight, "docker_json") as docker:
