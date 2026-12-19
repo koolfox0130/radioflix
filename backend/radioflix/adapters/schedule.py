@@ -60,6 +60,9 @@ class ScheduleAdapter(RfriendsAdapter):
                 for prog in station.findall("./progs/prog"):
                     start = datetime.strptime(prog.attrib["ft"], "%Y%m%d%H%M%S").replace(tzinfo=JST)
                     end = datetime.strptime(prog.attrib["to"], "%Y%m%d%H%M%S").replace(tzinfo=JST)
+                    # A zero-length placeholder is not a broadcast. Keep the regional guide.
+                    if start == end:
+                        continue
                     bid = hashlib.sha256(f"{sid}:{start.isoformat()}:{end.isoformat()}".encode()).hexdigest()
                     b = Broadcast(id=bid, station=sid, region=self.area, title=prog.findtext("title", ""), starts_at=start, ends_at=end)
                     metadata = {name: prog.findtext(name) for name in ("pfm", "desc", "info", "img", "genre", "failed_record", "ts_in_ng", "ts_out_ng")}
