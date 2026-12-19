@@ -115,6 +115,35 @@ class GuideTests(unittest.TestCase):
         data = self.client.get('/api/schedule?date=2030-01-09&date=2030-01-10').json()
         self.assertEqual(data['availability'], 'unavailable')
     def test_missing_station(self): self.assertEqual(self.get(station='TBS').json()['days'][0]['availability'], 'station_missing')
+    def test_zero_duration_in_another_station_does_not_hide_valid_broadcast(self):
+        placeholder = b'<station id="TBS"><progs><prog ft="20300110001500" to="20300110001500"/></progs></station>'
+        guide = xml().replace(b'</stations>', placeholder + b'</stations>')
+        self.schedule.stations()
+        with patch('radioflix.adapters.schedule.urlopen', return_value=io.BytesIO(guide)):
+            response = self.get()
+        self.assertEqual(response.status_code, 200)
+        day = response.json()['days'][0]
+        self.assertEqual(day['availability'], 'ok')
+        self.assertEqual([b['title'] for b in day['broadcasts']], ['New show'])
+        self.assertFalse(self.store.path.exists())
+        self.assertEqual(self.gateway.creates, [])
+
+    def test_guide_with_only_zero_duration_is_not_available(self):
+        self.schedule.stations()
+        guide = xml().replace(b'20300109130000', b'20300109120000')
+        with patch('radioflix.adapters.schedule.urlopen', return_value=io.BytesIO(guide)):
+            day = self.get().json()['days'][0]
+        self.assertEqual(day['availability'], 'not_available')
+        self.assertEqual(day['broadcasts'], [])
+
+    def test_reversed_time_still_fails_closed(self):
+        self.schedule.stations()
+        guide = xml().replace(b'20300109130000', b'20300109110000')
+        with patch('radioflix.adapters.schedule.urlopen', return_value=io.BytesIO(guide)):
+            day = self.get().json()['days'][0]
+        self.assertEqual(day['availability'], 'fetch_failed')
+        self.assertEqual(day['broadcasts'], [])
+
     def test_stable_id_revision_changes(self):
         a = self.item()
         with patch.object(self.schedule, '_xml', return_value=self.schedule._parse_xml(xml(title='Changed title'))):
