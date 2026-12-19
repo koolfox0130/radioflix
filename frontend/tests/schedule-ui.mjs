@@ -78,9 +78,18 @@ try {
     let timefreeState = "available", timefreePosts = 0, timefreeFailure = false, timefreeEnabled = true;
     const timefreeLabels = { available: "録音", queued: "録音待ち", running: "録音中…", completed: "録音済み", failed: "録音失敗", expired: "期限切れ", unknown: "録音状態確認待ち", cancelled: "取消済み" };
     const seen = [];
+    let artworkRequests = 0;
+    const artworkSource = "https://program-static.cf.radiko.jp/fixture.png";
     const reply = (route, data, status=200) => route.fulfill({status, contentType:"application/json",body:JSON.stringify(data)});
     await context.route("**/*", async route => {
       const request = route.request(), url = new URL(request.url());
+      if (request.url() === artworkSource || request.url() === artworkSource + "?broken") {
+        assert.equal(request.headers().referer, undefined);
+        artworkRequests++;
+        return request.url().endsWith("?broken") ? route.fulfill({status: 404}) : route.fulfill({
+          status: 200, contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
+        });
+      }
       if (url.origin !== origin) return route.abort();
       if (!url.pathname.startsWith("/api/")) return route.continue();
       if (url.pathname === "/api/timefree/jobs") {
@@ -104,12 +113,18 @@ try {
       const date=url.searchParams.get("date"), station=url.searchParams.get("station")||"JORF", past=date<today;
       return reply(route,{today,writes_enabled:false,days:[{radio_date:date,availability:failed?"fetch_failed":"ok",broadcasts:failed?[]:[{
         id:"slot",station,station_name:station==="JORF"?"ラジオ日本":"TBSラジオ",title:"長い番組名 テスト番組 番組表の折り返し表示確認用タイトル",performer:"テスト出演者",
+        ...(date === offset(-1) ? {metadata:{img:artworkSource+"?broken"}} :
+          date === today ? {metadata:{img:station === "TBS" ? "https://program-static.cf.radiko.jp.invalid/fixture.png" : artworkSource}} : {}),
         starts_at:date+"T12:00:00+09:00",ends_at:date+"T13:00:00+09:00",schedule_revision:"a".repeat(64),
         reservation_label:state,recording_state:"unknown",native_state:"unknown",allowed_actions:past||state!=="未予約"?[]:["once","weekly"],timefree_message:past?"past":"",
         ...(past ? { timefree_state: timefreeState, timefree_label: timefreeLabels[timefreeState], timefree_enabled: timefreeEnabled && timefreeState === "available" } : {}),
       }]}]});
     });
     await page.goto(base, { waitUntil: "domcontentloaded" }); await page.getByText("テスト出演者",{exact:true}).waitFor();
+    const artwork = page.getByTestId("program-artwork");
+    await page.waitForFunction(() => document.querySelector("summary img")?.naturalWidth > 0);
+    assert.equal(await artwork.locator("img").getAttribute("alt"), "");checks++;
+    assert.equal(await artwork.getAttribute("aria-hidden"), "true");checks++;
     await page.waitForFunction(() => Boolean(navigator.serviceWorker?.controller));
     assert.equal(new URL(await page.locator('link[rel="manifest"]').getAttribute("href"), base).pathname, "/radioflix.webmanifest");checks++;
     assert.equal(await page.getByRole("navigation",{name:"メインナビゲーション"}).getByRole("link").count(),3);checks++;
@@ -124,6 +139,8 @@ try {
     })), "date labels must stay on one line with padding and a 48px tap target");checks++;
     assert.equal(await page.locator('[aria-label="放送局"] button').count(),3);checks++;
     await page.getByRole("button",{name:"TBSラジオ",exact:true}).click();await page.waitForURL(url=>url.searchParams.get("station")==="TBS");await page.locator("summary").filter({hasText:"TBSラジオ"}).waitFor();assert(seen.at(-1).includes("station=TBS"));checks++;
+    assert.equal(await artwork.locator("img").count(), 0);checks++;
+    assert.equal(artworkRequests, 1);checks++;
     await page.getByRole("button",{name:labels[7 + 1],exact:true}).click();await page.waitForURL(url=>url.searchParams.get("date")===offset(1));await page.getByRole("heading",{name:offset(1)+" の番組"}).waitFor();await page.locator("summary").waitFor();assert(seen.at(-1).includes(offset(1)));checks++;
     const dateRail = page.locator('[aria-label="放送日"]');
     // The date-change handler centers and saves the rail on an animation frame.
@@ -159,7 +176,12 @@ try {
     await once.evaluate(b=>{b.click();b.click();});await page.locator("summary").filter({hasText:"今回のみ予約済み"}).waitFor();assert.equal(posts,1);assert.equal(mode,"once");checks++;
     state="未予約";await page.getByRole("button",{name:"再読み込み"}).click();await page.locator("summary").waitFor();await page.locator("summary").click();await page.getByRole("button",{name:"毎週録音",exact:true}).click();await page.locator("summary").filter({hasText:"毎週録音中"}).waitFor();assert.equal(posts,2);assert.equal(mode,"weekly");checks++;
     state="未予約";postFailure=true;await page.getByRole("button",{name:"再読み込み"}).click();await page.locator("summary").waitFor();await page.locator("summary").click();await page.getByRole("button",{name:"今回だけ録音",exact:true}).click();await page.getByText("rfriends3で予約済みです。既存予約は変更していません。",{exact:true}).waitFor();checks++;
-    await page.getByRole("button",{name:labels[7 + -1],exact:true}).click();await page.locator("summary").waitFor();await page.locator("summary").click();
+    const brokenArtwork = page.waitForRequest(artworkSource + "?broken");
+    await page.getByRole("button",{name:labels[7 + -1],exact:true}).click();await page.locator("summary").waitFor();
+    await brokenArtwork;
+    await artwork.locator("img").waitFor({state:"detached"});
+    assert.equal(await artwork.textContent(), "♫");checks++;
+    await page.locator("summary").click();
     const record = page.getByRole("button", { name: "録音", exact: true });
     await record.waitFor(); assert.equal(await page.getByRole("button",{name:"今回だけ録音",exact:true}).count(),0);checks++;
     assert((await record.boundingBox()).height >= 48); checks++;

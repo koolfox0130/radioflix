@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 type Station = { id: string; name: string };
 type Broadcast = {
   id: string; station: string; station_name: string; title: string; performer: string | null;
+  metadata?: { img?: string | null };
   starts_at: string; ends_at: string; schedule_revision: string;
   reservation_label: string; recording_state: string; native_state: string;
   allowed_actions: string[]; timefree_message: string;
@@ -12,6 +13,29 @@ type Broadcast = {
 };
 type Schedule = { today: string; writes_enabled: boolean; days: { radio_date: string; availability: string; broadcasts: Broadcast[] }[] };
 const failure = "この日の番組表を取得できませんでした";
+function artworkUrl(value: string | null | undefined) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return url.origin === "https://program-static.cf.radiko.jp" && !url.username && !url.password
+      ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+function BroadcastArtwork({ src }: { src: string | null }) {
+  const [failed, setFailed] = useState(false);
+  return <span aria-hidden="true" data-testid="program-artwork" className="relative flex aspect-square w-14 shrink-0 items-center justify-center overflow-hidden rounded-md bg-zinc-800 text-sm text-zinc-400">
+    <span>♫</span>
+    {src && !failed && (
+      // Use only the validated Radiko image; do not proxy it through the app.
+      // eslint-disable-next-line @next/next/no-img-element
+      <img src={src} alt="" width={56} height={56} loading="lazy" decoding="async"
+        referrerPolicy="no-referrer" onError={() => setFailed(true)}
+        className="absolute inset-0 size-full bg-zinc-800 object-contain" />
+    )}
+  </span>;
+}
 function radioToday() { return new Date(Date.now() + 4 * 3600000).toISOString().slice(0, 10); }
 function dateOffset(date: string, offset: number) { return new Date(Date.parse(date + "T12:00:00Z") + offset * 86400000).toISOString().slice(0, 10); }
 function validDate(value: string | null) {
@@ -209,10 +233,15 @@ function ScheduleContent() {
       {loading ? <p role="status">番組表を読み込み中…</p> : error || !day || day.availability !== "ok" ? <p role="alert">{failure}</p> :
         <div className="space-y-3">{day.broadcasts.map(b => <details key={b.id} className="rounded-xl border border-zinc-700 bg-zinc-900 p-4">
           <summary className="min-h-12 cursor-pointer break-words">
-            <span className="block text-sm text-zinc-300">{timeLabel(b.starts_at, date)}〜{timeLabel(b.ends_at, date)} · {b.station_name}</span>
-            <span className="my-2 block font-bold">{b.title}</span>
-            {b.performer && <span className="block">{b.performer}</span>}
-            <span className="mt-2 block text-sm text-amber-200">{b.reservation_label}</span>
+            <span className="flex items-start gap-3">
+              <BroadcastArtwork key={b.metadata?.img ?? ""} src={artworkUrl(b.metadata?.img)} />
+              <span className="block min-w-0">
+                <span className="block text-sm text-zinc-300">{timeLabel(b.starts_at, date)}〜{timeLabel(b.ends_at, date)} · {b.station_name}</span>
+                <span className="my-2 block font-bold">{b.title}</span>
+                {b.performer && <span className="block">{b.performer}</span>}
+                <span className="mt-2 block text-sm text-amber-200">{b.reservation_label}</span>
+              </span>
+            </span>
           </summary>
           <div className="mt-4 space-y-3">
             <p className="text-sm text-zinc-400">録音状態：{b.timefree_label && b.timefree_state !== "available" ? b.timefree_label : "未確認"}</p>
