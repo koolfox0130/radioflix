@@ -1,0 +1,44 @@
+# SentinelX fixture-test bridge v2 (review candidate)
+
+This optional test-only upgrade keeps the existing `kool-ai-radioflix-test`
+command and enrolled SentinelX agent unchanged. It requires the separately
+installed v1 worker and its private 0700 request/result directory.
+
+- For each request the downloader resolves the public RadioFlix main reference,
+  downloads only two fixture-test files at that exact commit, checks the
+  Git blob hashes and writes one bounded atomic bundle. It executes no
+  downloaded source. No GitHub token is used. HTTPS redirects are refused.
+- The isolated worker reads only a bundle matching the request ID; stale,
+  oversized, incomplete, wrong-path or failed fetches fail closed. It has
+  no external network, no production mounts and no Docker socket.
+- A contained supervisor runs as container root with only DAC_OVERRIDE,
+  SETUID, SETGID and KILL to mediate private 0700 folders, launch and
+  terminate the child as UID/GID 10002 with no supplementary groups.
+  The test child cannot traverse either communication directory, and its
+  writable temporary filesystem is bounded. No privileged mode is used.
+- Result includes the tested commit, passed/skipped count, and exit code.
+  The known two Docker CLI-dependent skips are required; unexpected skips,
+  incomplete results or fewer than 24 tests fail the fixture gate.
+- The installer stages an independent preflight and switches only the test
+  worker after success. It retains the previous worker for rollback.
+  The SentinelX agent and production services are not restarted. The
+  installed supervisor script is fixed, not dynamically updated.
+
+## Operator boundaries
+
+Only public main is supported, not arbitrary URLs, branches, commands,
+repositories or PR forks. Tests are code from the repository owner and are
+not a security proof or deployment authorization. The downloader may hit
+GitHub unauthenticated API rate limits; a failed fetch never silently uses
+an older commit. The current 40-second v1 client deadline still applies.
+The script does not persist container startup across NAS reboots.
+
+Review the pinned files and their SHA-256 before running the installer as an
+operator. After installation, run the existing SentinelX test command and
+check the returned commit. This is not an actual recording/production test.
+
+If needed, rollback only the test components:
+```sh
+sudo docker rm -f kool-ai-radioflix-test-fetcher-v2 kool-ai-radioflix-test-worker-v2
+sudo docker start kool-ai-radioflix-test-worker
+```
