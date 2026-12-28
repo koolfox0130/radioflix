@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Operator-reviewed, pinned bridge upgrade. Does not modify the existing agent.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "Preflight failed at line $LINENO" >&2' ERR
 
 BASE=${1:?Usage: bash install_sentinelx_test_bridge.sh /absolute/existing/monitor-directory}
 case "$BASE" in /*) ;; *) exit 2;; esac
@@ -8,13 +9,16 @@ SOURCE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/sentinelx_test_bridg
 test -f "$SOURCE"
 
 OLD=kool-ai-radioflix-test-worker
-AGENT=sentinelx-cloud-agent-devtest
+AGENT=""
+MODE=${2:---probe-only}
+case "$MODE" in --probe-only|--install) ;; *) echo "Unknown mode: $MODE"; exit 2;; esac
 FETCH=kool-ai-radioflix-test-fetcher-v2
 WORK=kool-ai-radioflix-test-worker-v2
 PF=kool-ai-radioflix-test-fetcher-probe
 PW=kool-ai-radioflix-test-worker-probe
 PYIMAGE=python:3.11-slim-bookworm
 DEST="$BASE/test-bridge-v2"
+if [ "$MODE" = --probe-only ]; then DEST="$BASE/test-bridge-v2-probe"; fi
 LINK="$BASE/test-link"
 D=(sudo docker)
 sudo -v
@@ -25,8 +29,23 @@ for name in "$FETCH" "$WORK" "$PF" "$PW"; do
     echo "Existing candidate: $name"; exit 1
   fi
 done
-test "$("${D[@]}" inspect -f '{{.State.Running}}' "$OLD")" = true
-test "$("${D[@]}" inspect -f '{{.State.Running}}' "$AGENT")" = true
+if [ "$("${D[@]}" inspect -f '{{.State.Running}}' "$OLD")" != true ]; then
+  echo "Existing worker is not running"; exit 1
+fi
+for candidate in sentinelx-cloud-agent-workspace sentinelx-cloud-agent-devtest; do
+  if [ "$("${D[@]}" inspect -f '{{.State.Running}}' "$candidate" 2>/dev/null || true)" = true ]; then
+    if [ -n "$AGENT" ]; then echo "Multiple active agents; stop"; exit 1; fi
+    AGENT=$candidate
+  fi
+done
+if [ -z "$AGENT" ]; then echo "No supported active agent"; exit 1; fi
+echo "Active agent: $AGENT"
+# Existing operator recovery service pins the old container identity.
+# Never replace it without an explicit migration procedure.
+if [ "$MODE" = --install ] && sudo test -e "$BASE/worker-control-v1"; then
+  echo "Managed v1 worker detected. Use --probe-only; migration required."
+  exit 1
+fi
 AGENT_IMAGE=$("${D[@]}" inspect -f '{{.Config.Image}}' "$AGENT")
 "${D[@]}" image inspect "$PYIMAGE" >/dev/null
 sudo test ! -L "$BASE"
@@ -34,7 +53,9 @@ sudo test ! -L "$LINK"
 test "$(sudo stat -c '%u:%g:%a' "$LINK")" = "10001:10001:700"
 test "$(sudo stat -c '%u' "$BASE")" = 0
 case "$(sudo stat -c '%a' "$BASE")" in 700|750|755) ;; *) echo "Unexpected directory mode"; exit 1;; esac
-sudo test ! -e "$DEST"
+if sudo test -e "$DEST"; then
+  echo "Existing candidate directory: $DEST"; exit 1
+fi
 
 SWITCHED=0
 cleanup() {
@@ -78,12 +99,24 @@ run_pair() {
 
 echo "===== Independent preflight ====="
 run_pair "$PF" "$PW" "$DEST/probe-link" "$DEST/probe-bundle"
-"${D[@]}" run --rm --network none --read-only --cap-drop ALL \
+PROBE_RC=0
+RESULT=$("${D[@]}" run --rm --network none --read-only --cap-drop ALL \
   --user 10001:10001 --security-opt no-new-privileges:true \
   --mount "type=bind,src=$DEST/probe-link,dst=/test-link" \
-  --entrypoint /usr/local/bin/kool-ai-radioflix-test "$AGENT_IMAGE"
+  --entrypoint /usr/local/bin/kool-ai-radioflix-test "$AGENT_IMAGE") || PROBE_RC=$?
+printf '%s\n' "$RESULT"
 "${D[@]}" rm -f "$PF" "$PW"
+if [ "$MODE" = --probe-only ]; then
+  REPORT=$(mktemp)
+  if [ -n "$RESULT" ]; then printf '%s\n' "$RESULT" > "$REPORT"; else printf '{"status":"PROBE_EXEC_ERROR"}\n' > "$REPORT"; fi
+  sudo install -o root -g 10001 -m 0640 "$REPORT" "$BASE/export/dev-bridge-probe.json"
+  rm -f "$REPORT"
+  if [ "$PROBE_RC" -ne 0 ]; then echo "Probe failed; existing worker unchanged"; exit "$PROBE_RC"; fi
+  echo "===== Probe PASS; existing worker unchanged ====="
+  exit 0
+fi
 
+if [ "$PROBE_RC" -ne 0 ]; then exit "$PROBE_RC"; fi
 echo "===== Switch test worker only ====="
 SWITCHED=1
 "${D[@]}" stop "$OLD"
