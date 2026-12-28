@@ -16,9 +16,8 @@ FETCH=kool-ai-radioflix-test-fetcher-v2
 WORK=kool-ai-radioflix-test-worker-v2
 PF=kool-ai-radioflix-test-fetcher-probe
 PW=kool-ai-radioflix-test-worker-probe
-PYIMAGE=python:3.11-slim-bookworm
 DEST="$BASE/test-bridge-v2"
-if [ "$MODE" = --probe-only ]; then DEST="$BASE/test-bridge-v2-probe"; fi
+if [ "$MODE" = --probe-only ]; then DEST="$BASE/test-bridge-v2-probe-$(date +%Y%m%d-%H%M%S)"; fi
 LINK="$BASE/test-link"
 D=(sudo docker)
 sudo -v
@@ -47,7 +46,18 @@ if [ "$MODE" = --install ] && sudo test -e "$BASE/worker-control-v1"; then
   exit 1
 fi
 AGENT_IMAGE=$("${D[@]}" inspect -f '{{.Config.Image}}' "$AGENT")
-"${D[@]}" image inspect "$PYIMAGE" >/dev/null
+# Pin the immutable local image ID of the proven v1 Worker, not a
+# mutable Python tag that could have been restored from an ARM NAS.
+PYIMAGE=$("${D[@]}" inspect -f '{{.Image}}' "$OLD")
+[[ "$PYIMAGE" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid worker image ID"; exit 1; }
+PLATFORM=$("${D[@]}" image inspect -f '{{.Os}}/{{.Architecture}}' "$PYIMAGE")
+AGENT_PLATFORM=$("${D[@]}" image inspect -f '{{.Os}}/{{.Architecture}}' "$AGENT_IMAGE")
+echo "Worker image platform: $PLATFORM"
+echo "Agent image platform: $AGENT_PLATFORM"
+if [ "$PLATFORM" != linux/amd64 ] || [ "$AGENT_PLATFORM" != linux/amd64 ]; then
+  echo "Native amd64 images required; existing worker unchanged."
+  exit 1
+fi
 sudo test ! -L "$BASE"
 sudo test ! -L "$LINK"
 test "$(sudo stat -c '%u:%g:%a' "$LINK")" = "10001:10001:700"
@@ -85,7 +95,8 @@ run_pair() {
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
     --mount "type=bind,src=$link,dst=/test-link,readonly" \
     --mount "type=bind,src=$bundle,dst=/bundle" \
-    "$PYIMAGE" python3 -I -B /bridge.py fetcher
+    --platform linux/amd64 --entrypoint /usr/local/bin/python3 \
+    "$PYIMAGE" -I -B /bridge.py fetcher
   # The offline supervisor drops the test subprocess to UID/GID 10002.
   # Only the supervisor can read/write the private request/result folder.
   "${D[@]}" run -d --name "$worker" "${shared[@]}" \
@@ -94,17 +105,34 @@ run_pair() {
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
     --mount "type=bind,src=$link,dst=/test-link" \
     --mount "type=bind,src=$bundle,dst=/bundle,readonly" \
-    "$PYIMAGE" python3 -I -B /bridge.py worker
+    --platform linux/amd64 --entrypoint /usr/local/bin/python3 \
+    "$PYIMAGE" -I -B /bridge.py worker
 }
 
 echo "===== Independent preflight ====="
 run_pair "$PF" "$PW" "$DEST/probe-link" "$DEST/probe-bundle"
 PROBE_RC=0
+# Surface a startup failure before waiting on the client timeout.
+sleep 1
+for name in "$PF" "$PW"; do
+  if [ "$("${D[@]}" inspect -f '{{.State.Running}}' "$name")" != true ]; then
+    echo "Probe container did not start: $name"
+    "${D[@]}" inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} Error={{.State.Error}}' "$name" || true
+    "${D[@]}" logs --tail 10 "$name" 2>&1 || true
+    exit 1
+  fi
+done
 RESULT=$("${D[@]}" run --rm --network none --read-only --cap-drop ALL \
   --user 10001:10001 --security-opt no-new-privileges:true \
   --mount "type=bind,src=$DEST/probe-link,dst=/test-link" \
   --entrypoint /usr/local/bin/kool-ai-radioflix-test "$AGENT_IMAGE") || PROBE_RC=$?
 printf '%s\n' "$RESULT"
+if [ "$PROBE_RC" -ne 0 ]; then
+  for name in "$PF" "$PW"; do
+    "${D[@]}" inspect -f '{{.Name}} Status={{.State.Status}} ExitCode={{.State.ExitCode}} Error={{.State.Error}}' "$name" || true
+    "${D[@]}" logs --tail 10 "$name" 2>&1 || true
+  done
+fi
 "${D[@]}" rm -f "$PF" "$PW"
 if [ "$MODE" = --probe-only ]; then
   REPORT=$(mktemp)
