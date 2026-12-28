@@ -52,3 +52,9 @@ Neither the existing worker nor its recovery-controller pin is changed.
 The optional `--install` mode refuses to proceed if a separate
 `worker-control-v1` recovery installation is present. A reviewed migration
 of that controller is required before replacing a managed worker.
+
+The installer resolves the existing running v1 worker's immutable local Docker
+image ID and verifies both worker and Agent architectures are linux/amd64
+before it creates the probe. This avoids relying on a mutable Python tag that
+may refer to an ARM64 image from an earlier NAS. The probe uses explicit
+amd64 platform and Python entrypoint, and reports probe startup errors.
