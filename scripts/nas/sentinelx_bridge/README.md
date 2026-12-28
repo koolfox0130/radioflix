@@ -31,13 +31,16 @@ repositories or PR forks. Tests are code from the repository owner and are
 not a security proof or deployment authorization. The downloader may hit
 GitHub unauthenticated API rate limits; a failed fetch never silently uses
 an older commit. The current 40-second v1 client deadline still applies.
-The script does not persist container startup across NAS reboots.
+The independent probe does not persist across NAS reboots. The managed
+migration configures both new containers with unless-stopped restart policies.
 
 Review the pinned files and their SHA-256 before running the installer as an
 operator. After installation, run the existing SentinelX test command and
 check the returned commit. This is not an actual recording/production test.
 
-If needed, rollback only the test components:
+For the **unmanaged installer only**, rollback the test components using the
+following commands. Do not use these for a managed migration: its worker name
+and recovery pin must be restored together.
 ```sh
 sudo docker rm -f kool-ai-radioflix-test-fetcher-v2 kool-ai-radioflix-test-worker-v2
 sudo docker start kool-ai-radioflix-test-worker
@@ -58,3 +61,20 @@ image ID and verifies both worker and Agent architectures are linux/amd64
 before it creates the probe. This avoids relying on a mutable Python tag that
 may refer to an ARM64 image from an earlier NAS. The probe uses explicit
 amd64 platform and Python entrypoint, and reports probe startup errors.
+
+### Managed worker migration (separate operator step)
+
+After a successful native-amd64 probe, `migrate_managed_worker.py` supports the
+specific reviewed v1 recovery controller. It refuses unknown controller
+hashes, changed container pins, duplicate candidate names, stale probe
+results, or unexpected directory ownership. It requires the same pinned
+bridge script in its directory and operator root execution. It retains the
+old worker as `kool-ai-radioflix-test-worker-v1-retained` (restart disabled),
+uses its immutable local image for the new pair, keeps the monitored worker
+name, and updates only the recovery controller's fixed ID and previous state
+under its lock. Both new containers use the existing restart policy. A
+failed cutover or failed dynamic test restores the previous worker, pin,
+and controller state, if the host remains available. The old code and
+candidate IDs are retained for operator recovery. Abrupt power loss or
+Docker unavailability during migration may require manual recovery; no
+production service or Agent is restarted by this script.
