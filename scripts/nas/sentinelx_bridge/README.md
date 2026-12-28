@@ -42,3 +42,13 @@ If needed, rollback only the test components:
 sudo docker rm -f kool-ai-radioflix-test-fetcher-v2 kool-ai-radioflix-test-worker-v2
 sudo docker start kool-ai-radioflix-test-worker
 ```
+
+### Managed-worker compatibility
+
+The installer defaults to `--probe-only`. It selects the one active
+supported Agent (workspace or devtest), creates an independent temporary
+pair, and exports the probe result to `export/dev-bridge-probe.json`.
+Neither the existing worker nor its recovery-controller pin is changed.
+The optional `--install` mode refuses to proceed if a separate
+`worker-control-v1` recovery installation is present. A reviewed migration
+of that controller is required before replacing a managed worker.
