@@ -1,9 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Response
 import uuid
+import os
+import threading
 
 from radioflix.api.recording_auth import recording_authorization
 from radioflix.audit import append_weekly_cancel_audit, audit_timestamp
 from radioflix.schemas.reservations import RecordingError, ReservationRequest
+from radioflix.services.recording_health import report as recording_health_report
 
 
 def reservation_router(service, programs):
@@ -35,6 +38,20 @@ def reservation_router(service, programs):
     @router.get("/reservations")
     def listing():
         return service.list()
+
+    health_lock = threading.Lock()
+
+    @router.get("/recording-health")
+    def recording_health():
+        # Opt-in after separate deployment approval; never access the recorder.
+        if os.getenv("RADIOFLIX_RECORDING_HEALTH_ENABLED", "0") != "1":
+            raise HTTPException(503, detail={"code": "health_disabled"})
+        if not health_lock.acquire(blocking=False):
+            raise HTTPException(503, detail={"code": "health_busy"})
+        try:
+            return recording_health_report(service.list(), programs.radiko_dir)
+        finally:
+            health_lock.release()
 
     @router.get("/subscriptions")
     def subscriptions():
